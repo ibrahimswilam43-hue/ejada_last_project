@@ -6,7 +6,7 @@ import streamlit as st
 
 import data
 import engine as E
-from odoo_client import Odoo
+from odoo_rpc import Odoo
 
 # ====== إعدادات قابلة للتعديل ======
 STATE_LABELS = {
