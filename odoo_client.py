@@ -58,9 +58,22 @@ class Odoo:
     execute = execute_kw
 
     # ---- اختصارات شائعة
-    def search_read(self, model, domain=None, fields=None, **kw):
+    @staticmethod
+    def _map_extra(extra, names, kw):
+        """بيحوّل الـ positional الزيادة لأسماء Odoo بالترتيب، وbool لوحده = lazy."""
+        extra = list(extra)
+        if "lazy" in names and len(extra) == 1 and isinstance(extra[0], bool):
+            kw["lazy"] = extra[0]
+            return kw
+        for name, val in zip(names, extra):
+            if val is not None:
+                kw[name] = val
+        return kw
+
+    def search_read(self, model, domain=None, fields=None, *extra, **kw):
         if fields is not None:
             kw["fields"] = fields
+        self._map_extra(extra, ["offset", "limit", "order"], kw)
         return self.execute_kw(model, "search_read", [domain or []], kw)
 
     def search(self, model, domain=None, **kw):
@@ -74,7 +87,11 @@ class Odoo:
             kw["fields"] = fields
         return self.execute_kw(model, "read", [ids], kw)
 
-    def read_group(self, model, domain, fields, groupby, **kw):
+    def read_group(self, model, domain, fields, groupby, *extra, **kw):
+        # ترتيب Odoo: offset, limit, orderby, lazy
+        self._map_extra(extra, ["offset", "limit", "orderby", "lazy"], kw)
+        if isinstance(groupby, str):
+            groupby = [groupby]
         return self.execute_kw(model, "read_group", [domain or [], fields, groupby], kw)
 
     def fields_get(self, model, **kw):
