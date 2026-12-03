@@ -5,8 +5,10 @@ import pandas as pd
 import streamlit as st
 
 import ai as AI
+import buckets as BK
 import data
 import engine as E
+import insights as I
 import pace as P
 import ui as U
 from odoo_rpc import Odoo
@@ -21,14 +23,31 @@ STATE_LABELS = {
 }
 DEFAULT_STATES = ["accounting_approval", "supervisor_approval"]
 DEFAULT_COLOR = "#0A7A74"
-PAGES = ["نظرة عامة", "نبض الشهر", "شركة", "مقارنة فترات", "اسأل بياناتك"]
+DEBT_EDGES = "1000, 3000, 5000, 10000, 20000, 50000"
+PAY_EDGES = "100, 250, 500, 1000, 2500, 5000"
+PAGES = ["نظرة عامة", "التنبيهات", "نبض الشهر", "شركة", "فئات المديونية", "مقارنة فترات", "اسأل بياناتك"]
 # ===================================
 
-st.set_page_config(page_title="صحة التحصيل", page_icon="📈", layout="wide")
+st.set_page_config(page_title="صحة التحصيل", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 
 
-def show(html):
-    U.show(st, html)
+def show(html, where=None):
+    U.show(where or st, html)
+
+
+def secret(section, key):
+    try:
+        return (st.secrets.get(section) or {}).get(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def parse_edges(txt, fallback):
+    try:
+        v = sorted({float(x) for x in str(txt).replace("،", ",").split(",") if x.strip()})
+        return tuple(x for x in v if x > 0) or tuple(fallback)
+    except ValueError:
+        return tuple(fallback)
 
 
 # ---------------------------------------------------------------- البيانات
@@ -48,27 +67,46 @@ def fetch_extra(states):
     return data.fetch_extra(get_odoo(), states)
 
 
-with st.sidebar:
-    st.markdown("#### ⚙️ الإعدادات")
-    with st.expander("الهوية"):
-        company = st.text_input("اسم الشركة", "إجادة")
-        color = st.color_picker("اللون الرئيسي", DEFAULT_COLOR)
-    with st.expander("مصدر البيانات"):
-        states = st.multiselect("حالات الدفع المحسوبة كتحصيل", list(STATE_LABELS),
-                                default=DEFAULT_STATES, format_func=STATE_LABELS.get)
-        snap_file = st.file_uploader("اختياري: ملف لقطة (odoo_metadata_7.json) بدل Odoo", type=["json"])
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_links():
+    return data.link_candidates(get_odoo())
+
+
+@st.cache_data(ttl=1800, show_spinner="جاري سحب فئات المبالغ من Odoo...")
+def fetch_buckets(states, debt_edges, pay_edges, link):
+    return data.fetch_buckets(get_odoo(), states, debt_edges, pay_edges, link)
+
+
+# ---------------------------------------------------------------- الهيدر + زرار الإعدادات
+h_col, g_col = st.columns([7, 1.25], vertical_alignment="center")
+head_ph = h_col.empty()
+with g_col:
+    pop = st.popover("⚙️ الإعدادات", use_container_width=True)
+T_DATA, T_JUDGE, T_BUCKETS, T_AI, T_BRAND = pop.tabs(["البيانات", "الحكم", "فئات المبالغ", "الذكاء الاصطناعي", "الهوية"])
+
+with T_BRAND:
+    company = st.text_input("اسم الشركة", "إجادة", key="cfg_company")
+    color = st.color_picker("اللون الرئيسي", DEFAULT_COLOR, key="cfg_color")
+with T_DATA:
+    states = st.multiselect("حالات الدفع المحسوبة كتحصيل", list(STATE_LABELS), default=DEFAULT_STATES,
+                            format_func=STATE_LABELS.get, key="cfg_states")
+    snap_file = st.file_uploader("اختياري: ملف لقطة (odoo_metadata_7.json) بدل Odoo", type=["json"], key="cfg_snap")
+    if st.button("🔄 تحديث البيانات من Odoo دلوقتي", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 
 show(U.css(color))
 
 if not states:
-    st.info("اختار حالة دفع واحدة على الأقل من الإعدادات.")
+    st.info("اختار حالة دفع واحدة على الأقل من ⚙️ الإعدادات ← البيانات.")
     st.stop()
 
 snap_path = os.environ.get("EJADA_SNAPSHOT")
+SNAPSHOT = snap_file is not None or bool(snap_path and os.path.exists(snap_path))
 try:
     if snap_file is not None:
         frames = data.from_snapshot(json.load(snap_file))
-    elif snap_path and os.path.exists(snap_path):
+    elif SNAPSHOT:
         frames = data.from_snapshot(json.load(open(snap_path, encoding="utf-8")))
     else:
         frames = fetch_frames(tuple(sorted(states)))
@@ -82,16 +120,47 @@ last_data_month = frames["pay"]["month"].max()
 default_asof = min((pd.Timestamp.today().normalize().replace(day=1) - pd.DateOffset(months=1)), last_data_month)
 all_months = list(pd.date_range(last_data_month - pd.DateOffset(months=47), last_data_month, freq="MS"))
 
-with st.sidebar:
-    with st.expander("الحكم على الحالة"):
-        asof = st.selectbox("آخر شهر محسوب", all_months, index=all_months.index(default_asof),
-                            format_func=P.mlabel, help="الشهر الناقص بيضلل المقارنة، فالافتراضي آخر شهر كامل.")
-        window = st.slider("عدد الشهور الأخيرة اللي بنحكم عليها", 1, 6, 3)
-        baseline = st.slider("عدد الشهور السابقة للمقارنة", 3, 24, 12)
-        green = st.slider("أخضر لو التحصيل ≥ % من المتوسط السابق", 100, 150, 110)
-        red = st.slider("أحمر لو التحصيل < % من المتوسط السابق", 50, 100, 85)
-        min_hist = st.slider("أقل تاريخ (شهور) للحكم", 2, 12, 4)
-        min_monthly = st.number_input("أقل متوسط شهري يتحسب (ريال)", 0, 1_000_000, 10_000, step=5_000)
+with T_JUDGE:
+    asof = st.selectbox("آخر شهر محسوب", all_months, index=all_months.index(default_asof), key="cfg_asof",
+                        format_func=P.mlabel, help="الشهر الناقص بيضلل المقارنة، فالافتراضي آخر شهر كامل.")
+    j1, j2 = st.columns(2)
+    window = j1.slider("الشهور الأخيرة اللي بنحكم عليها", 1, 6, 3, key="cfg_window")
+    baseline = j2.slider("الشهور السابقة للمقارنة", 3, 24, 12, key="cfg_baseline")
+    green = j1.slider("أخضر لو ≥ % من المتوسط السابق", 100, 150, 110, key="cfg_green")
+    red = j2.slider("أحمر لو < % من المتوسط السابق", 50, 100, 85, key="cfg_red")
+    min_hist = j1.slider("أقل تاريخ (شهور) للحكم", 2, 12, 4, key="cfg_minhist")
+    min_monthly = j2.number_input("أقل متوسط شهري يتحسب (ريال)", 0, 1_000_000, 10_000, step=5_000, key="cfg_minmonthly")
+
+with T_BUCKETS:
+    debt_edges = parse_edges(st.text_input("حدود فئات مبلغ المديونية (ريال، مفصولة بفاصلة)", DEBT_EDGES,
+                                           key="cfg_debt_edges"), [float(x) for x in DEBT_EDGES.split(",")])
+    pay_edges = parse_edges(st.text_input("حدود فئات مبلغ الدفعة (ريال)", PAY_EDGES, key="cfg_pay_edges"),
+                            [float(x) for x in PAY_EDGES.split(",")])
+    link_opts = ["auto", "none"]
+    link_names = {"auto": "تلقائي", "none": "مفيش ربط (فئات الدفعة بس)"}
+    if not SNAPSHOT:
+        try:
+            for k, lab in fetch_links():
+                link_opts.append(k)
+                link_names[k] = f"{lab} ({k})"
+        except Exception as ex:  # noqa: BLE001
+            st.caption(f"مقدرتش أقرا حقول الدفعة من Odoo: {ex}")
+    link_sel = st.selectbox("حقل ربط الدفعة بالمطالبة (عشان نعرف مبلغ مديونيتها)", link_opts,
+                            format_func=lambda k: link_names.get(k, k), key="cfg_link")
+    link = (link_opts[2] if len(link_opts) > 2 else None) if link_sel == "auto" else (None if link_sel == "none" else link_sel)
+
+with T_AI:
+    hf_secret = secret("huggingface", "token")
+    if hf_secret:
+        st.caption("✓ توكن Hugging Face متسجّل في Secrets.")
+        hf_token = hf_secret
+    else:
+        hf_token = st.text_input("توكن Hugging Face (للتجربة: بيتنسي لما تقفل الصفحة)", type="password",
+                                 key="cfg_hf_token", placeholder="hf_...")
+    model_sel = st.selectbox("الموديل", AI.MODELS + ["موديل تاني…"], key="cfg_model",
+                             help="لو موديل مش شغال، جرّب غيره. كلهم بيتحاسبوا من نفس الرصيد المجاني.")
+    hf_model = st.text_input("اسم الموديل من Hugging Face", key="cfg_model_custom") if model_sel == "موديل تاني…" else model_sel
+    hf_base = st.text_input("عنوان الـ API (متغيّروش غير لو عارف)", AI.HF_BASE, key="cfg_base")
 
 S = E.Settings(window=window, baseline=baseline, green=green / 100, red=red / 100,
                min_history=min_hist, min_monthly=float(min_monthly))
@@ -112,12 +181,22 @@ def keep_view():
 
 def load_extra():
     """البيانات اليومية: من Odoo بس (ملف اللقطة مفيهوش بيانات يومية)."""
-    if snap_file is not None or (snap_path and os.path.exists(snap_path)):
+    if SNAPSHOT:
         return None
     try:
         return fetch_extra(tuple(sorted(states)))
     except Exception as ex:  # noqa: BLE001
         st.error(f"تعذّر سحب البيانات اليومية: {ex}")
+        return None
+
+
+def load_buckets():
+    if SNAPSHOT:
+        return None
+    try:
+        return fetch_buckets(tuple(sorted(states)), debt_edges, pay_edges, link)
+    except Exception as ex:  # noqa: BLE001
+        st.error(f"تعذّر سحب فئات المبالغ: {ex}")
         return None
 
 
@@ -149,7 +228,7 @@ def pid_select(col=st):
 # ---------------------------------------------------------------- الهيدر والتنقل
 show(U.header(f"صحة التحصيل · {company}",
               f"الحكم على آخر {S.window} شهور حتى {P.mlabel(asof)} مقابل المتوسط السابق لنفس المحفظة",
-              f"آخر بيانات: {P.mlabel(last_data_month)}"))
+              f"آخر بيانات: {P.mlabel(last_data_month)}"), head_ph)
 
 st.session_state.setdefault("view", PAGES[0])
 if st.session_state["view"] not in PAGES:
@@ -159,7 +238,6 @@ if hasattr(st, "segmented_control"):
 else:
     view = st.radio("العرض", PAGES, key="view", horizontal=True, label_visibility="collapsed")
 view = view or st.session_state.get("_last_view", PAGES[0])
-st.write("")
 
 overview = E.evaluate_all(frames, asof, S)
 
@@ -190,9 +268,9 @@ if view == "نظرة عامة":
     rest = overview[(overview.pid != E.ALL) & overview.level.isin(show_lv)]
     if rest.empty:
         st.info("مفيش محافظ بالتصفية دي.")
-    for i in range(0, len(rest), 3):
-        cols = st.columns(3, gap="medium")
-        for col, (_, row) in zip(cols, rest.iloc[i:i + 3].iterrows()):
+    for i in range(0, len(rest), 4):
+        cols = st.columns(4, gap="medium")
+        for col, (_, row) in zip(cols, rest.iloc[i:i + 4].iterrows()):
             tone = U.LEVEL_TONE[row["level"]]
             c = U.TONES[tone][0]
             ratio = (f'<span class="t-{tone}">{U.num(f"{row.ratio * 100:.0f}%")} من المعتاد</span>'
@@ -229,15 +307,24 @@ elif view == "شركة":
     last = df.tail(24)
     labels = [mlab(m, len(last)) for m in last.index]
     hl = {i for i, m in enumerate(last.index) if m in win}
-    show(U.card(U.bars(labels, last.collected.tolist(), hl, W=1120, H=300), "التحصيل الشهري",
+    show(U.card(U.bars(labels, last.collected.tolist(), hl, W=1500, H=320), "التحصيل الشهري",
                 f"آخر {len(last)} شهر · الأعمدة الملوّنة هي فترة الحكم"))
     c1, c2 = st.columns(2, gap="medium")
     with c1:
-        show(U.card(U.bars(labels, last.workers.fillna(0).tolist(), hl, color="#5C717C", W=520, H=220),
+        show(U.card(U.bars(labels, last.workers.fillna(0).tolist(), hl, color="#5C717C", W=760, H=240),
                     "الموظفين الشغالين"))
     with c2:
-        show(U.card(U.bars(labels, last.assigned_n.tolist(), hl, color="#5C717C", W=520, H=220),
+        show(U.card(U.bars(labels, last.assigned_n.tolist(), hl, color="#5C717C", W=760, H=240),
                     "المطالبات المُسندة"))
+    dec = I.decompose(df, asof, S)
+    if dec:
+        c1, c2 = st.columns([1.5, 1], gap="medium")
+        with c1:
+            show(U.card(U.waterfall(dec["steps"]), "ليه الرقم اتغيّر؟",
+                        "متوسط التحصيل الشهري = الموظفين × الدفعات لكل موظف × متوسط الدفعة"))
+        with c2:
+            show(U.card("".join(f'<p class="note" style="font-size:14px;color:var(--ink)">{x}</p>' for x in dec["lines"]),
+                        "التفسير بالأرقام"))
     recs = E.recommendations(df, asof, S, ev)
     if recs:
         show(U.card("".join(f'<p class="note" style="font-size:14px;color:var(--ink)">• {r}</p>' for r in recs),
@@ -426,27 +513,138 @@ elif view == "نبض الشهر":
                  'في فترة المقارنة، و"متوقف" = كان بيحصّل ومفيش سداد في المدة دي. الموظف اللي ابتدى في نص الشهر '
                  'هيبان في الهبوط أو الجديد، فخد بالك قبل الحكم. الشارت الصغير بالترتيب من أقدم شهر لأحدث شهر.</p>')
 
+# ================================================================ التنبيهات
+elif view == "التنبيهات":
+    X = load_extra()
+    groups = I.alerts(frames, X, overview, S, asof, names)
+    n_bad = len(groups[0][2])
+    show(U.verdict("ملخص النهارده" if n_bad else "مفيش حاجة مقلقة النهارده",
+                   [f"{len(groups[0][2])} حاجة محتاجة انتباه، {len(groups[1][2])} خبر كويس، {len(groups[2][2])} للعلم.",
+                    "التنبيهات بتتحسب لوحدها من الأرقام: المحافظ اللي في تراجع، الشهر الجاري مقارنةً بنفس المدة، "
+                    "الموظفين اللي وقفوا، الدفعات الاستثنائية، والأيام اللي مفيهاش إدخال."],
+                   "bad" if n_bad else "good"))
+    show(U.alert_groups(groups))
+    if X is None:
+        show('<p class="note">تنبيهات الشهر الجاري والموظفين محتاجة اتصال مباشر بـ Odoo (مش ملف لقطة).</p>')
+
+# ================================================================ فئات المديونية
+elif view == "فئات المديونية":
+    if SNAPSHOT:
+        st.info("فئات المبالغ محتاجة اتصال مباشر بـ Odoo (ملف اللقطة مفيهوش التفاصيل دي).")
+        st.stop()
+    Bk = load_buckets()
+    if Bk is None:
+        st.stop()
+    ms = set()
+    for k in ("debt_pay", "debt_cl", "pay_size"):
+        if Bk[k] is not None and not Bk[k].empty:
+            ms |= set(Bk[k]["month"])
+    months = sorted(ms)
+    if not months:
+        st.info("مفيش بيانات في الفترة المتاحة.")
+        st.stop()
+    c1, c2, c3 = st.columns([1.6, 2.6, 1.8], gap="medium", vertical_alignment="bottom")
+    pid = pid_select(c1)
+    last_full = max([m for m in months if m <= asof] or [months[-1]])
+    i_end = months.index(last_full)
+    rng = c2.select_slider("الفترة", options=months, value=(months[max(0, i_end - 2)], last_full), format_func=P.mlabel)
+    with c3:
+        kind = segmented("النوع", ["debt", "pay"], "bk_kind",
+                         lambda x: "حسب مبلغ المديونية" if x == "debt" else "حسب مبلغ الدفعة")
+    if kind == "debt" and not BK.available(Bk, "debt"):
+        show(U.card(
+            "<p class='note' style='font-size:14px;color:var(--ink)'>عشان أعرف السداد جاي من أنهي مبلغ مديونية، لازم الدفعة "
+            "تكون مربوطة بالمطالبة في Odoo. ملقتش حقل في <code>request.collection</code> بيشاور على <code>crm.lead</code>. "
+            "لو فيه حقل ربط باسم تاني، اختاره من ⚙️ الإعدادات ← فئات المبالغ.</p>"
+            "<p class='note'>لحد كده تقدر تشوف التحصيل حسب مبلغ الدفعة نفسها من الاختيار اللي فوق.</p>",
+            "مفيش ربط بين الدفعة والمطالبة"))
+        st.stop()
+    a, b = rng
+    L = len(pd.date_range(a, b, freq="MS"))
+    pa, pb = E.mshift(a, -L), E.mshift(a, -1)
+    t = BK.summary(Bk, pid, a, b, kind)
+    prev = BK.summary(Bk, pid, pa, pb, kind)
+    per = P.mlabel(a) if a == b else f"{P.mlabel(a)} ← {P.mlabel(b)}"
+    show(U.verdict(f"التحصيل جاي منين؟ · {names[pid]}", [per] + BK.sentences(t, prev, kind), "new"))
+    tot = t["التحصيل"].sum()
+    npay = t["عدد الدفعات"].sum()
+    if kind == "debt":
+        debt = t["مديونية مُسندة"].sum()
+        show(U.kpis([
+            ("التحصيل في الفترة", U.num(U.fm(tot)), f"من مطالبات مربوطة بفئة"),
+            ("المديونية المُسندة في الفترة", U.num(U.fm(debt)), f"{U.fm(t['مطالبات مُسندة'].sum())} مطالبة"),
+            ("التحصيل ÷ المديونية المُسندة", U.num(U.pct(tot / debt * 100 if debt else None, sign=False)),
+             "مؤشر تقريبي (مش نفس المطالبات)"),
+            ("متوسط الدفعة", U.num(U.fm(tot / npay if npay else None)), f"{U.fm(npay)} دفعة"),
+        ]))
+    else:
+        show(U.kpis([
+            ("التحصيل في الفترة", U.num(U.fm(tot)), ""),
+            ("عدد الدفعات", U.num(U.fm(npay)), ""),
+            ("متوسط الدفعة", U.num(U.fm(tot / npay if npay else None)), ""),
+            ("أكبر فئة", U.e(t.loc[t["التحصيل"].idxmax(), "الفئة"]) if tot else "—", "من حيث المبلغ"),
+        ]))
+    labels = t["الفئة"].tolist()
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        if kind == "debt":
+            show(U.card(U.grouped(labels, t["من التحصيل %"].tolist(), t["من المديونية %"].tolist(),
+                                  "نصيبها من التحصيل", "نصيبها من المديونية المُسندة", W=640, H=280,
+                                  fmt=lambda v: f"{v:.0f}%"),
+                        "نصيب كل فئة: تحصيل مقابل مديونية",
+                        "لو العمود الملوّن أعلى من الرمادي، الفئة بتجيب أكتر من حجمها"))
+        else:
+            show(U.card(U.grouped(labels, t["من التحصيل %"].tolist(), t["من عدد الدفعات %"].tolist(),
+                                  "نصيبها من المبلغ", "نصيبها من عدد الدفعات", W=640, H=280,
+                                  fmt=lambda v: f"{v:.0f}%"), "نصيب كل فئة: مبلغ مقابل عدد"))
+    with c2:
+        show(U.card(U.bars(labels, t["التحصيل"].tolist(), {int(t["التحصيل"].values.argmax())} if tot else set(),
+                           W=640, H=280, value_fmt=U.short), "التحصيل لكل فئة", "بالريال"))
+    rows = []
+    for _, r in t.iterrows():
+        base = [f"<b>{U.num(r['الفئة'])}</b>", U.num(U.fm(r["التحصيل"])), U.num(U.pct(r["من التحصيل %"], sign=False)),
+                U.num(U.fm(r["عدد الدفعات"])), U.num(U.fm(r["متوسط الدفعة"]))]
+        if kind == "debt":
+            ef = r["الكفاءة"]
+            tn = "flat" if pd.isna(ef) else ("good" if ef >= 1.15 else ("bad" if ef <= 0.85 else "flat"))
+            base += [U.num(U.fm(r["مطالبات مُسندة"])), U.num(U.fm(r["مديونية مُسندة"])),
+                     U.num(U.pct(r["من المديونية %"], sign=False)), U.num(U.pct(r["التحصيل ÷ المديونية %"], sign=False, nd=2)),
+                     U.pill("—" if pd.isna(ef) else f"×{ef:.2f}", tn)]
+        else:
+            base += [U.num(U.pct(r["من عدد الدفعات %"], sign=False))]
+        rows.append(base)
+    cols = [("الفئة", False), ("التحصيل", True), ("من التحصيل", True), ("عدد الدفعات", True), ("متوسط الدفعة", True)]
+    cols += ([("مطالبات مُسندة", True), ("مديونية مُسندة", True), ("من المديونية", True), ("تحصيل ÷ مديونية", True),
+              ("الكفاءة", False)] if kind == "debt" else [("من عدد الدفعات", True)])
+    show(U.card(U.table(cols, rows), "التفاصيل لكل فئة"))
+    first = Bk["pay_size" if kind == "pay" else "debt_pay"]["month"].min()
+    hs = BK.monthly_share(Bk, pid, first, b, kind)
+    if not hs.empty:
+        hs.index = [P.mlabel(m) for m in hs.index]
+        show(U.card(U.heat(hs), "نصيب كل فئة من التحصيل شهر بشهر",
+                    "كل صف = 100%. اللون الأغمق = النصيب الأكبر. بيبيّن لو التحصيل بيتحرك من فئة لفئة مع الوقت"))
+    show('<p class="note">مبلغ المديونية = مبلغ المطالبة (crm.lead) اللي الدفعة مربوطة بيها. "المديونية المُسندة" = المطالبات اللي '
+         'اتسندت في نفس الفترة، فـ"التحصيل ÷ المديونية" مؤشر تقريبي لأن الدفعة ممكن تكون على مطالبة اتسندت قبل كده. '
+         'الكفاءة = نصيب الفئة من التحصيل ÷ نصيبها من المديونية (أكبر من 1 = الفئة بتجيب أكتر من حجمها). '
+         'تقدر تغيّر حدود الفئات من ⚙️ الإعدادات ← فئات المبالغ.</p>')
+
 # ================================================================ اسأل بياناتك
 elif view == "اسأل بياناتك":
-    cfg = st.secrets.get("anthropic", {}) if hasattr(st, "secrets") else {}
-    api_key = cfg.get("api_key") if cfg else None
-    if not api_key:
+    if not hf_token:
         show(U.card(
             '<ol class="steps">'
-            '<li>افتح <b>platform.claude.com</b> واعمل حساب (أو سجّل دخول).</li>'
-            '<li>من <b>Settings ← Billing</b> اشحن رصيد (Buy credits). الخدمة مدفوعة مقدماً بالاستهلاك، '
-            'ومن غير رصيد المفتاح مش هيشتغل.</li>'
-            '<li>من <b>Settings ← API keys</b> دوس <b>Create key</b>، سمّيه مثلاً ejada-app، وانسخه فوراً '
-            '(بيبدأ بـ <code>sk-ant-</code> وبيظهر مرة واحدة بس).</li>'
-            '<li>في Streamlit Cloud: افتح التطبيق ← <b>Settings ← Secrets</b> وضيف تحت بيانات Odoo:'
-            '<br><code>[anthropic]</code><br><code>api_key = "sk-ant-..."</code></li>'
-            '<li>احفظ، والتطبيق هيعيد التشغيل لوحده والصفحة دي هتشتغل.</li></ol>'
-            '<p class="note">المفتاح سرّي زي باسورد Odoo: متحطهوش في الكود ولا على GitHub، مكانه الـ Secrets بس.</p>',
-            "اسأل بياناتك محتاجة مفتاح Claude API",
-            "خطوات مرة واحدة، حوالي 5 دقايق"))
+            '<li>اعمل حساب مجاني على <b>huggingface.co/join</b>.</li>'
+            '<li>من <b>Settings ← Access Tokens</b> دوس <b>Create new token</b>، اختار <b>Fine-grained</b>، '
+            'وعلّم على <b>Make calls to Inference Providers</b>. انسخ التوكن (بيبدأ بـ <code>hf_</code>).</li>'
+            '<li><b>للتجربة بسرعة:</b> الصقه في ⚙️ الإعدادات ← الذكاء الاصطناعي (بيتنسي لما تقفل الصفحة).</li>'
+            '<li><b>للدايم:</b> في Streamlit Cloud افتح Settings ← Secrets وضيف:<br>'
+            '<code>[huggingface]</code><br><code>token = "hf_..."</code></li></ol>'
+            '<p class="note">الحساب المجاني عليه رصيد شهري صغير، يكفي تجربة عدد محدود من الأسئلة. لو خلص، الصفحة هتقولك، '
+            'وتقدر تكمّل الشهر اللي بعده أو تشترك في PRO. التوكن سرّي زي باسورد Odoo: متحطهوش في الكود ولا على GitHub.</p>',
+            "اسأل بياناتك محتاجة توكن Hugging Face (مجاني)", "خطوات مرة واحدة، حوالي 3 دقايق"))
         st.stop()
     X = load_extra() or data.empty_extra()
-    tb = AI.Toolbox(frames, X, S, asof, frames["names"])
+    tb = AI.Toolbox(frames, X, S, asof, frames["names"], buckets=load_buckets())
     dmin = X["daily"]["date"].min() if not X["daily"].empty else None
     ctx = dict(company=company, today=pd.Timestamp.today().strftime("%Y-%m-%d"), asof=E.ym(asof),
                daily_from=dmin.strftime("%Y-%m-%d") if dmin is not None else "غير متاحة",
@@ -463,14 +661,14 @@ elif view == "اسأل بياناتك":
                 if it["error"]:
                     st.error(it["error"])
                 elif it["table"] is not None and not it["table"].empty:
-                    t = it["table"]
-                    if "التحصيل" in t.columns and len(t) > 2:
-                        lb = [str(i) for i in t.index]
-                        show(U.bars(lb, t["التحصيل"].tolist(), {len(lb) - 1}, W=1000, H=240))
-                    show(U.df_table(t))
+                    tt = it["table"]
+                    if "التحصيل" in tt.columns and len(tt) > 2:
+                        lb = [str(i) for i in tt.index]
+                        show(U.bars(lb, tt["التحصيل"].tolist(), {len(lb) - 1}, W=1000, H=240))
+                    show(U.df_table(tt))
 
-    c1, c2 = st.columns([5, 1])
-    c1.caption("الأرقام كلها بتتحسب بالكود من Odoo، والموديل بيختار الحسبة ويكتب الإجابة. "
+    c1, c2 = st.columns([5, 1], vertical_alignment="center")
+    c1.caption(f"الموديل: {hf_model} · الأرقام كلها بتتحسب بالكود من Odoo، والموديل بيختار الحسبة ويكتب الإجابة. "
                "مفيش أي بيانات مديونين بتتبعت له.")
     if c2.button("محادثة جديدة", use_container_width=True):
         st.session_state["chat"] = []
@@ -479,7 +677,7 @@ elif view == "اسأل بياناتك":
         sugg = ["الشهر ده ماشي إزاي مقارنة بالشهور اللي فاتت؟ وهنقفل على كام؟",
                 "مين أكتر 5 موظفين زادوا ومين أكتر 5 نزلوا الشهر ده؟",
                 "أنهي محافظ في تراجع وليه؟",
-                "قارن آخر 3 شهور بنفس الفترة السنة اللي فاتت للشركة كلها"]
+                "السدادات جاية من أنهي فئات مديونية في آخر 3 شهور؟"]
         cols = st.columns(2, gap="small")
         for i, sg in enumerate(sugg):
             if cols[i % 2].button(sg, key=f"sg{i}", use_container_width=True):
@@ -496,8 +694,7 @@ elif view == "اسأل بياناتك":
         with st.chat_message("assistant"):
             with st.spinner("بحسب..."):
                 try:
-                    ans, trace = AI.ask(q, [{"role": h["role"], "content": h["content"]} for h in chat], tb,
-                                        api_key, cfg.get("model"), ctx)
+                    ans, trace = AI.ask(q, chat, tb, hf_token, hf_model, ctx, hf_base)
                 except Exception as ex:  # noqa: BLE001
                     ans, trace = f"حصلت مشكلة: {ex}", []
             st.markdown(ans)

@@ -1,21 +1,27 @@
 """
-اسأل بياناتك: Claude بيختار أداة، والكود هو اللي بيحسب، وClaude بيصيغ الإجابة.
+اسأل بياناتك: الموديل بيختار حسبة، والكود هو اللي بيحسب، والموديل بيصيغ الإجابة.
+شغال مع أي API متوافق مع OpenAI، والافتراضي Hugging Face Inference Providers (فيه رصيد مجاني شهري صغير).
 الموديل مش بيشوف أي بيانات مديونين، بس أرقام مجمّعة وأسماء المحافظ والموظفين.
 """
 from __future__ import annotations
 
 import json
+import re
 
 import numpy as np
 import pandas as pd
 import requests
 
+import buckets as BK
 import engine as E
 import pace as P
 
-API_URL = "https://api.anthropic.com/v1/messages"
-DEFAULT_MODEL = "claude-sonnet-5-5"
-MAX_STEPS = 8
+HF_BASE = "https://router.huggingface.co/v1"
+MODELS = ["openai/gpt-oss-120b", "Qwen/Qwen3-235B-A22B-Instruct-2507", "meta-llama/Llama-3.3-70B-Instruct",
+          "deepseek-ai/DeepSeek-V3-0324"]
+DEFAULT_MODEL = MODELS[0]
+MAX_STEPS = 6
+MAX_PAYLOAD = 9000  # حروف نتيجة كل حسبة اللي بتروح للموديل (توفير للرصيد المجاني)
 
 TOOLS = [
     {"name": "list_portfolios",
@@ -69,6 +75,14 @@ TOOLS = [
          "start": {"type": "string", "description": "YYYY-MM-DD"},
          "end": {"type": "string", "description": "YYYY-MM-DD"}},
          "required": ["start", "end"]}},
+    {"name": "amount_buckets",
+     "description": "التحصيل جاي منين: توزيع التحصيل على فئات مبلغ المديونية (kind=debt) مع المديونية المُسندة والكفاءة، "
+                    "أو على فئات مبلغ الدفعة نفسها (kind=payment). الفترة من شهر لشهر.",
+     "input_schema": {"type": "object", "properties": {
+         "portfolio": {"type": "string"},
+         "kind": {"type": "string", "enum": ["debt", "payment"]},
+         "start": {"type": "string", "description": "YYYY-MM"},
+         "end": {"type": "string", "description": "YYYY-MM"}}}},
 ]
 
 SYSTEM = """إنت محلل بيانات تحصيل لشركة {company}. بترد بالعامية المصرية، باختصار ووضوح.
@@ -115,8 +129,9 @@ def _month(s, default):
 
 
 class Toolbox:
-    def __init__(self, frames, extra, settings, asof, names, today=None):
+    def __init__(self, frames, extra, settings, asof, names, today=None, buckets=None):
         self.f, self.x, self.S, self.asof = frames, extra, settings, asof
+        self.B = buckets
         self.names = dict(names)
         self.names[E.ALL] = "الشركة كلها"
         self.today = pd.Timestamp(today or pd.Timestamp.today()).normalize()
@@ -241,6 +256,21 @@ class Toolbox:
                           "يوم عمل": (ent > 0).values if ent is not None else None}).set_index("التاريخ")
         return {"المحفظة": self.names[pid], "rows": t.reset_index().to_dict("records")}, t
 
+    def amount_buckets(self, portfolio=None, kind="debt", start=None, end=None):
+        pid = self.pid(portfolio)
+        kind = "payment" if kind == "payment" else "debt"
+        k = "debt" if kind == "debt" else "pay"
+        if self.B is None:
+            raise ValueError("بيانات الفئات مش محمّلة. افتح صفحة فئات المديونية مرة الأول.")
+        if not BK.available(self.B, k):
+            raise ValueError("مفيش ربط بين الدفعة والمطالبة، فمتاح بس kind=payment.")
+        b = _month(end, self.asof)
+        a = _month(start, P.mstart(b - pd.DateOffset(months=2)))
+        t = BK.summary(self.B, pid, a, b, k)
+        return {"المحفظة": self.names[pid], "الفترة": f"{E.ym(a)} → {E.ym(b)}",
+                "النوع": "حسب مبلغ المديونية" if k == "debt" else "حسب مبلغ الدفعة",
+                "الجدول": t.to_dict("records")}, t.set_index("الفئة")
+
     def run(self, name, args):
         fn = getattr(self, name, None)
         if name not in {t["name"] for t in TOOLS} or fn is None:
@@ -248,46 +278,117 @@ class Toolbox:
         return fn(**(args or {}))
 
 
-def _call(api_key, model, system, messages):
-    r = requests.post(API_URL, timeout=120, headers={
-        "x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": model, "max_tokens": 2500, "system": system, "tools": TOOLS, "messages": messages})
-    if r.status_code != 200:
-        raise RuntimeError(f"خطأ من Claude API ({r.status_code}): {r.text[:300]}")
-    return r.json()
+class ApiError(RuntimeError):
+    pass
 
 
-def ask(question, history, toolbox: Toolbox, api_key, model=None, context=None):
-    """بيرجّع (الإجابة، trace). trace = [{tool, input, table, error}] عشان زرار "إزاي اتحسب"."""
-    ctx = dict(context or {})
-    system = SYSTEM.format(**ctx)
-    msgs = []
-    for h in history[-6:]:
-        msgs.append({"role": h["role"], "content": h["content"]})
-    msgs.append({"role": "user", "content": question})
+def _post(base, token, body):
+    r = requests.post(base.rstrip("/") + "/chat/completions", timeout=150,
+                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, json=body)
+    if r.status_code == 200:
+        return r.json()
+    txt = r.text[:400]
+    if r.status_code == 401:
+        raise ApiError("التوكن غلط أو منتهي. اعمل توكن جديد من Hugging Face بصلاحية Inference Providers.")
+    if r.status_code == 402:
+        raise ApiError("الرصيد المجاني الشهري خلص. استنى الشهر الجاي، أو اشترك في PRO، أو جرّب موديل أرخص.")
+    if r.status_code == 429:
+        raise ApiError("طلبات كتير في وقت قصير. استنى دقيقة وجرّب تاني.")
+    raise ApiError(f"{r.status_code}: {txt}")
+
+
+def _oa_tools():
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                              "parameters": t["input_schema"]}} for t in TOOLS]
+
+
+def _args(a):
+    if isinstance(a, dict):
+        return a
+    try:
+        v = json.loads(a or "{}")
+        return v if isinstance(v, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _exec(toolbox, name, args, trace):
+    item = {"tool": name, "input": args, "table": None, "error": None}
+    try:
+        data, table = toolbox.run(name, args)
+        item["table"] = table
+        payload = json.dumps(_clean(data), ensure_ascii=False)
+        if len(payload) > MAX_PAYLOAD:
+            payload = payload[:MAX_PAYLOAD] + "...(اتقصّت)"
+    except Exception as ex:  # noqa: BLE001
+        item["error"] = str(ex)
+        payload = f"خطأ: {ex}"
+    trace.append(item)
+    return payload
+
+
+def _ask_native(q, history, toolbox, token, model, base, system):
+    msgs = [{"role": "system", "content": system}] + history + [{"role": "user", "content": q}]
     trace = []
     for _ in range(MAX_STEPS):
-        resp = _call(api_key, model or DEFAULT_MODEL, system, msgs)
-        content = resp.get("content", [])
-        msgs.append({"role": "assistant", "content": content})
-        uses = [b for b in content if b.get("type") == "tool_use"]
-        if resp.get("stop_reason") != "tool_use" or not uses:
-            text = "\n".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
-            return text or "مقدرتش أطلع إجابة.", trace
-        results = []
-        for u in uses:
-            item = {"tool": u["name"], "input": u.get("input") or {}, "table": None, "error": None}
-            try:
-                data, table = toolbox.run(u["name"], u.get("input") or {})
-                item["table"] = table
-                payload = json.dumps(_clean(data), ensure_ascii=False)
-                if len(payload) > 30000:
-                    payload = payload[:30000] + "...(اتقصّت)"
-                results.append({"type": "tool_result", "tool_use_id": u["id"], "content": payload})
-            except Exception as e:  # noqa: BLE001
-                item["error"] = str(e)
-                results.append({"type": "tool_result", "tool_use_id": u["id"], "content": f"خطأ: {e}",
-                                "is_error": True})
-            trace.append(item)
-        msgs.append({"role": "user", "content": results})
-    return "الأسئلة دي محتاجة خطوات أكتر من المسموح. جرّب تقسّم السؤال.", trace
+        resp = _post(base, token, {"model": model, "messages": msgs, "tools": _oa_tools(), "tool_choice": "auto",
+                                   "max_tokens": 1800, "temperature": 0.2})
+        msg = resp["choices"][0]["message"]
+        calls = msg.get("tool_calls") or []
+        if not calls:
+            return (msg.get("content") or "").strip() or "مقدرتش أطلع إجابة.", trace
+        msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+        for c in calls:
+            fn = c.get("function", {})
+            payload = _exec(toolbox, fn.get("name", ""), _args(fn.get("arguments")), trace)
+            msgs.append({"role": "tool", "tool_call_id": c.get("id", ""), "name": fn.get("name", ""), "content": payload})
+    return "السؤال محتاج خطوات أكتر من المسموح. جرّب تقسّمه.", trace
+
+
+JSON_RULES = """
+مش هتقدر تنادي أدوات مباشرة. بدلها رد بـ JSON بس ومن غير أي كلام تاني، بواحد من الشكلين:
+{"calls": [{"tool": "اسم_الأداة", "args": {...}}]}   ← لو محتاج حسبة
+{"answer": "الإجابة النهائية بالعامية المصرية"}       ← لما يبقى عندك الأرقام
+الأدوات المتاحة:
+"""
+
+
+def _ask_json(q, history, toolbox, token, model, base, system):
+    tools_txt = "\n".join(f"- {t['name']}: {t['description']} | المدخلات: "
+                           f"{json.dumps(t['input_schema'].get('properties', {}), ensure_ascii=False)}" for t in TOOLS)
+    msgs = [{"role": "system", "content": system + JSON_RULES + tools_txt}] + history + [{"role": "user", "content": q}]
+    trace = []
+    for _ in range(MAX_STEPS):
+        resp = _post(base, token, {"model": model, "messages": msgs, "max_tokens": 1800, "temperature": 0.1})
+        txt = (resp["choices"][0]["message"].get("content") or "").strip()
+        m = re.search(r"\{.*\}", txt, re.S)
+        try:
+            obj = json.loads(m.group(0)) if m else None
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            return txt or "مقدرتش أطلع إجابة.", trace
+        if obj.get("answer"):
+            return str(obj["answer"]), trace
+        calls = obj.get("calls") or []
+        if not calls:
+            return txt, trace
+        msgs.append({"role": "assistant", "content": txt})
+        res = [{"tool": c.get("tool"), "result": _exec(toolbox, str(c.get("tool")), _args(c.get("args")), trace)}
+               for c in calls if isinstance(c, dict)]
+        msgs.append({"role": "user", "content": "نتايج الحسبات:\n" + json.dumps(res, ensure_ascii=False)})
+    return "السؤال محتاج خطوات أكتر من المسموح. جرّب تقسّمه.", trace
+
+
+def ask(question, history, toolbox: Toolbox, token, model=None, context=None, base=None):
+    """بيرجّع (الإجابة، trace). بيجرب استدعاء الأدوات الأصلي، ولو الموديل مش بيدعمه بيرجع لطريقة JSON."""
+    system = SYSTEM.format(**dict(context or {}))
+    hist = [{"role": h["role"], "content": h["content"]} for h in history[-6:]]
+    model, base = model or DEFAULT_MODEL, base or HF_BASE
+    try:
+        return _ask_native(question, hist, toolbox, token, model, base, system)
+    except ApiError as ex:
+        msg = str(ex)
+        if not msg[:3].isdigit() or "tool" not in msg.lower():
+            raise
+    return _ask_json(question, hist, toolbox, token, model, base, system)

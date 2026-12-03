@@ -182,3 +182,78 @@ def fetch_extra(odoo, states):
         c["collector"] = c["collector"].fillna("").astype(str).str.strip()
         out["coll"] = _num(c[["pid", "collector_id", "collector", "date", "amount", "n"]], ["amount", "n"])
     return out
+
+
+# ---------------------------------------------------------------- فئات المبالغ (المديونية والدفعة)
+BUCKET_MONTHS = 13  # كام شهر لورا
+
+
+def bucket_ranges(edges):
+    """edges = [1000, 3000, ...] → [(0,1000), (1000,3000), ..., (last, None)]"""
+    e = sorted({float(x) for x in edges if float(x) > 0})
+    lo = [0.0] + e
+    hi = e + [None]
+    return list(zip(lo, hi))
+
+
+def bucket_label(lo, hi):
+    if hi is None:
+        return f"{lo:,.0f}+"
+    if lo <= 0:
+        return f"أقل من {hi:,.0f}"
+    return f"{lo:,.0f} – {hi:,.0f}"
+
+
+def link_candidates(odoo):
+    """الحقول في الدفعة (request.collection) اللي بتشاور على المطالبة (crm.lead)."""
+    f = odoo.call("request.collection", "fields_get", [], {"attributes": ["type", "relation", "string"]})
+    out = [(k, v.get("string", k)) for k, v in f.items() if v.get("type") == "many2one" and v.get("relation") == "crm.lead"]
+    out.sort(key=lambda kv: (0 if any(w in kv[0] for w in ("claim", "lead")) else 1, kv[0]))
+    return out
+
+
+def _bdf(groups, rel_key, month_key, metrics, rename, b):
+    return _df(_flatten(groups, rel_key, month_key, metrics), rename).assign(bucket=b)
+
+
+def _cat(parts, rename):
+    cols = ["pid", "month"] + list(rename.values()) + ["bucket"]
+    parts = [p for p in parts if not p.empty]
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+
+
+def fetch_buckets(odoo, states, debt_edges, pay_edges, link=None):
+    """3 أنواع تجميع لكل فئة:
+    debt_pay : التحصيل حسب مبلغ المطالبة اللي الدفعة تابعة لها (محتاج حقل ربط الدفعة بالمطالبة).
+    debt_cl  : المطالبات المُسندة حسب مبلغها (عدد + إجمالي مديونية).
+    pay_size : التحصيل حسب مبلغ الدفعة نفسها (شغال دايماً).
+    """
+    states = list(states)
+    since = (pd.Timestamp.today().normalize().replace(day=1) - pd.DateOffset(months=BUCKET_MONTHS - 1)).strftime("%Y-%m-%d")
+    base_pay = [["state", "in", states], ["receipt_date", ">=", since], ["receipt_date", "<", DATE_MAX]]
+    dp, dc, ps = [], [], []
+    pay_ren = {"amount": "amount", "n": "n", "debtor_id": "debtors"}
+    cl_ren = {"amount": "amount", "n": "n", "debitor_id": "debtors"}
+    for b, (lo, hi) in enumerate(bucket_ranges(debt_edges)):
+        rng_cl = [["amount", ">=", lo]] + ([["amount", "<", hi]] if hi else [])
+        g = odoo.read_group("crm.lead", [["assign_date", ">=", since], ["assign_date", "<", DATE_MAX]] + rng_cl,
+                            ["amount:sum", "debitor_id:count_distinct"], ["portfolio_id", "assign_date:month"], True)
+        dc.append(_bdf(g, "portfolio_id", "assign_date:month", ["amount", "debitor_id"], cl_ren, b))
+        if link:
+            rng = [[f"{link}.amount", ">=", lo]] + ([[f"{link}.amount", "<", hi]] if hi else [])
+            g = odoo.read_group("request.collection", base_pay + rng, ["amount:sum", "debtor_id:count_distinct"],
+                                ["claim_type", "receipt_date:month"], True)
+            dp.append(_bdf(g, "claim_type", "receipt_date:month", ["amount", "debtor_id"], pay_ren, b))
+    for b, (lo, hi) in enumerate(bucket_ranges(pay_edges)):
+        rng = [["amount", ">=", lo]] + ([["amount", "<", hi]] if hi else [])
+        g = odoo.read_group("request.collection", base_pay + rng, ["amount:sum", "debtor_id:count_distinct"],
+                            ["claim_type", "receipt_date:month"], True)
+        ps.append(_bdf(g, "claim_type", "receipt_date:month", ["amount", "debtor_id"], pay_ren, b))
+    return {
+        "debt_pay": _cat(dp, pay_ren) if link else None,
+        "debt_cl": _cat(dc, cl_ren),
+        "pay_size": _cat(ps, pay_ren),
+        "debt_labels": [bucket_label(lo, hi) for lo, hi in bucket_ranges(debt_edges)],
+        "pay_labels": [bucket_label(lo, hi) for lo, hi in bucket_ranges(pay_edges)],
+        "link": link,
+    }

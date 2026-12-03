@@ -83,7 +83,19 @@ def css(accent: str) -> str:
 .stApp [data-testid="stChatMessageContent"]{{font-family:var(--font)!important}}
 [data-testid="stHeader"]{{background:transparent}}
 #MainMenu,footer,[data-testid="stDecoration"]{{visibility:hidden;height:0}}
-.block-container,[data-testid="stMainBlockContainer"]{{padding-top:2.2rem;padding-bottom:4rem;max-width:1200px}}
+.block-container,[data-testid="stMainBlockContainer"]{{padding:1.4rem 2.2rem 4rem;max-width:100%}}
+[data-testid="stSidebarCollapsedControl"],[data-testid="stSidebar"]{{display:none}}
+[data-testid="stBaseButton-segmented_control"],[data-testid="stBaseButton-pills"]{{background:var(--surf)!important;
+color:var(--ink)!important;border-color:var(--line)!important}}
+[data-testid="stBaseButton-segmented_control"]:hover,[data-testid="stBaseButton-pills"]:hover{{color:var(--accent)!important}}
+[data-testid="stBaseButton-segmented_controlActive"]{{background:var(--accent)!important;border-color:var(--accent)!important}}
+[data-testid="stBaseButton-segmented_controlActive"] *{{color:#fff!important}}
+[data-testid="stBaseButton-pillsActive"]{{background:var(--accent-soft)!important;border-color:var(--accent)!important}}
+[data-testid="stBaseButton-pillsActive"] *{{color:var(--accent)!important}}
+.stApp [data-baseweb="select"]>div,.stApp [data-baseweb="input"],.stApp [data-baseweb="base-input"],
+.stApp [data-baseweb="textarea"]{{background:var(--surf)!important;border-color:var(--line)!important;border-radius:10px!important}}
+[data-testid="stPopoverBody"]{{direction:rtl;min-width:min(620px,92vw)}}
+[data-testid="stPopover"] button{{border-radius:10px;background:var(--surf);border:1px solid var(--line)}}
 [data-testid="stSidebar"]{{direction:rtl;background:var(--surf);border-left:1px solid var(--line)}}
 [data-testid="stSidebar"] [data-testid="stExpander"]{{border:1px solid var(--line);border-radius:12px;background:var(--surf)}}
 [data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] .pcard){{border-radius:14px}}
@@ -123,7 +135,7 @@ border:1px solid var(--line);border-radius:999px;padding:4px 12px}}
 .tbl tr:last-child td{{border-bottom:0}}
 .tbl tbody tr:hover td{{background:#F7F9FA}}
 .tbl tr.hl:hover td{{background:var(--accent-soft)}}
-.chart svg{{display:block;width:100%;height:auto;direction:ltr}}
+.chart svg{{display:block;width:100%;height:auto;max-height:460px;direction:ltr}}
 .chart{{overflow-x:auto}}
 .legend{{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12.5px;color:var(--muted);margin-top:8px}}
 .legend i{{display:inline-block;width:10px;height:10px;border-radius:3px;margin-inline-end:6px;vertical-align:-1px}}
@@ -146,6 +158,13 @@ font-size:13.5px;margin:0 0 8px}}
 .steps li::before{{content:counter(s);position:absolute;right:0;top:8px;width:26px;height:26px;border-radius:50%;
 background:var(--accent-soft);color:var(--accent);font-weight:700;display:flex;align-items:center;justify-content:center;font-size:13px}}
 .steps code{{direction:ltr;unicode-bidi:isolate;background:#F1F4F6;border-radius:6px;padding:1px 6px;font-size:12.5px}}
+.heat td.h{{text-align:center;font-variant-numeric:tabular-nums}}
+.alist{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:0 0 14px}}
+.agrp{{background:var(--surf);border:1px solid var(--line);border-radius:14px;padding:14px 16px;border-top:4px solid}}
+.agrp h4{{margin:0 0 8px;padding:0;font-size:15px;font-weight:700}}
+.agrp .it{{font-size:13.5px;line-height:1.75;padding:7px 0;border-bottom:1px dashed var(--line);color:var(--ink)}}
+.agrp .it:last-child{{border-bottom:0}}
+@media (max-width:1100px){{.alist{{grid-template-columns:1fr}}}}
 @media (max-width:820px){{.kpis{{grid-template-columns:repeat(2,minmax(0,1fr))}}.movers{{grid-template-columns:1fr}}
 .verdict .t{{font-size:18px}}}}
 </style>"""
@@ -309,7 +328,7 @@ def bars(labels, values, hl=(), color="var(--accent)", base="#C9D3D9", sub=None,
     return f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
 
 
-def grouped(labels, a, b, na="الفترة أ", nb="الفترة ب", W=720, H=260):
+def grouped(labels, a, b, na="الفترة أ", nb="الفترة ب", W=720, H=260, fmt=None):
     n = len(labels)
     if n == 0:
         return ""
@@ -329,7 +348,7 @@ def grouped(labels, a, b, na="الفترة أ", nb="الفترة ب", W=720, H=2
                      f'<title>{e(nm)} · {e(labels[i])}: {fm(v)}</title></rect>')
             if n <= 12 and v:
                 g.append(f'<text x="{x + bw / 2:.1f}" y="{H - mb - h - 5:.1f}" text-anchor="middle" font-size="10" '
-                         f'fill="{MUTED}">{e(short(v))}</text>')
+                         f'fill="{MUTED}">{e((fmt or short)(v))}</text>')
         g.append(f'<text x="{cx:.1f}" y="{H - mb + 18:.1f}" text-anchor="middle" font-size="11" fill="{MUTED}">{e(labels[i])}</text>')
     return (f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
             + legend([(na, "var(--accent)"), (nb, "#A0AFB8")]))
@@ -391,3 +410,71 @@ def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)"):
             g.append(f'<rect x="{X(i) - w / 2:.1f}" y="{mt}" width="{w:.1f}" height="{H - mt - mb}" fill="transparent">'
                      f'<title>{e(chr(10).join(tip))}</title></rect>')
     return f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
+
+
+def heat(df: pd.DataFrame, fmt=lambda v: f"{v:.0f}%", first_col="الشهر"):
+    """جدول حراري: كل خلية لونها على قد قيمتها (نسبة من صفها)."""
+    if df.empty:
+        return ""
+    mx = float(np.nanmax(df.values)) or 1.0
+    th = f"<th>{e(first_col)}</th>" + "".join(f'<th style="text-align:center">{num(c)}</th>' for c in df.columns)
+    rows = []
+    for idx, r in df.iterrows():
+        tds = []
+        for v in r.values:
+            if pd.isna(v):
+                tds.append('<td class="h">—</td>')
+                continue
+            a = max(4, min(85, v / mx * 85))
+            col = "#fff" if a > 55 else INK
+            tds.append(f'<td class="h" style="background:color-mix(in srgb,var(--accent) {a:.0f}%,white);color:{col}">'
+                       f'{num(fmt(v))}</td>')
+        rows.append(f"<tr><td>{e(idx)}</td>{''.join(tds)}</tr>")
+    return f'<div class="tbl heat"><table><thead><tr>{th}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
+def waterfall(steps, W=760, H=300):
+    """steps: [(label, value, 'total'|'delta')] بالترتيب."""
+    if not steps:
+        return ""
+    ml, mr, mt, mb = 10, 10, 30, 40
+    run, bars_ = 0.0, []
+    for lab, v, k in steps:
+        if k == "total":
+            bars_.append((lab, 0.0, v, k, v))
+            run = v
+        else:
+            bars_.append((lab, run, run + v, k, v))
+            run += v
+    hi = max(max(b[1], b[2]) for b in bars_) * 1.1
+    lo = min(0.0, min(min(b[1], b[2]) for b in bars_))
+    Y = lambda v: mt + (hi - v) / (hi - lo) * (H - mt - mb)  # noqa: E731
+    n = len(bars_)
+    bw = (W - ml - mr) / n
+    g = [f'<line x1="{ml}" x2="{W - mr}" y1="{Y(0):.1f}" y2="{Y(0):.1f}" stroke="{LINE}"/>']
+    for i, (lab, a, b, k, v) in enumerate(bars_):
+        x = ml + i * bw + bw * 0.2
+        w = bw * 0.6
+        top, bot = Y(max(a, b)), Y(min(a, b))
+        c = "#7A8C97" if k == "total" else (UP if v >= 0 else DOWN)
+        g.append(f'<rect x="{x:.1f}" y="{top:.1f}" width="{w:.1f}" height="{max(bot - top, 1):.1f}" rx="4" fill="{c}">'
+                 f'<title>{e(lab)}: {fm(v)}</title></rect>')
+        txt = fm(v) if k == "total" else (("+" if v >= 0 else "") + fm(v))
+        g.append(f'<text x="{x + w / 2:.1f}" y="{top - 7:.1f}" text-anchor="middle" font-size="12" font-weight="700" '
+                 f'fill="{c}">{e(txt)}</text>')
+        g.append(f'<text x="{x + w / 2:.1f}" y="{H - mb + 18:.1f}" text-anchor="middle" font-size="12" fill="{INK}">{e(lab)}</text>')
+        if i < n - 1:
+            g.append(f'<line x1="{x + w:.1f}" x2="{x + bw:.1f}" y1="{Y(b):.1f}" y2="{Y(b):.1f}" stroke="{MUTED}" '
+                     f'stroke-dasharray="3 3"/>')
+    return f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
+
+
+def alert_groups(groups):
+    """groups: [(title, tone, [html items])]"""
+    out = []
+    for title, tone, items in groups:
+        c = TONES[tone][0]
+        body = "".join(f'<div class="it">{it}</div>' for it in items) or '<div class="it" style="color:var(--muted)">مفيش حاجة هنا 👌</div>'
+        out.append(f'<div class="agrp" style="border-top-color:{c}"><h4 style="color:{c}">{e(title)} '
+                   f'<span class="pill p-{tone}">{len(items)}</span></h4>{body}</div>')
+    return '<div class="alist">' + "".join(out) + "</div>"
