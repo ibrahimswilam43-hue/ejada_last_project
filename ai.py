@@ -13,7 +13,9 @@ import pandas as pd
 import requests
 
 import buckets as BK
+import drivers as DR
 import engine as E
+import forecast as FC
 import pace as P
 
 HF_BASE = "https://router.huggingface.co/v1"
@@ -115,6 +117,14 @@ TOOLS = [
          "portfolio": {"type": "string", "description": "لو by=collector: محفظة معيّنة (فاضي = الكل)"},
          "limit": {"type": "integer"}},
          "required": ["compare_month"]}},
+    {"name": "forecast",
+     "description": "توقّع التحصيل الشهري للشهور الجاية لمحفظة أو للشركة كلها، بمدى متوقّع ودقة النموذج في الاختبار على الماضي.",
+     "input_schema": {"type": "object", "properties": {
+         "portfolio": {"type": "string"}, "months": {"type": "integer", "description": "كام شهر قدام (1-6)"}}}},
+    {"name": "payment_drivers",
+     "description": "نتيجة نموذج 'مين بيدفع؟': أكتر حقول المطالبة تأثيراً على السداد (IV)، ونسبة السداد في كل فئة مقارنةً بالمتوسط، "
+                    "ودقة النموذج. متاح بس لو حد درّب النموذج من صفحة مين بيدفع؟.",
+     "input_schema": {"type": "object", "properties": {"top": {"type": "integer"}}}},
     {"name": "amount_buckets",
      "description": "التحصيل جاي منين: توزيع التحصيل على فئات مبلغ المديونية (kind=debt) مع المديونية المُسندة والكفاءة، "
                     "أو على فئات مبلغ الدفعة نفسها (kind=payment). الفترة من شهر لشهر.",
@@ -135,6 +145,7 @@ SYSTEM = """إنت محلل بيانات تحصيل لشركة {company}. بتر
 - اذكر الفترة والمحفظة اللي حسبت عليها. الشهر اللي لسه ماخلصش لازم يتقارن بنفس المدة مش بالشهر كامل.
 - الأرقام بالريال، اكتبها بفواصل الآلاف. ابدأ بالإجابة المباشرة، بعدين التفاصيل في نقط قليلة.
 - لازم تستخدم أداة واحدة على الأقل قبل ما تجاوب. أسئلة "مين السبب / ليه الشهر ده أقل أو أعلى" → who_changed.
+  أسئلة "هنحصّل كام الشهر الجاي / التوقّع" → forecast. أسئلة "مين بيدفع / إيه اللي بيأثر على السداد" → payment_drivers.
 - متفكرش كتير: اختار الأداة على طول، ولما النتايج ترجع اكتب الإجابة.
 
 معلومات:
@@ -171,9 +182,10 @@ def _month(s, default):
 
 
 class Toolbox:
-    def __init__(self, frames, extra, settings, asof, names, today=None, buckets=None):
+    def __init__(self, frames, extra, settings, asof, names, today=None, buckets=None, drivers=None):
         self.f, self.x, self.S, self.asof = frames, extra, settings, asof
         self.B = buckets
+        self.D = drivers
         self.names = dict(names)
         self.names[E.ALL] = "الشركة كلها"
         self.today = pd.Timestamp(today or pd.Timestamp.today()).normalize()
@@ -319,6 +331,35 @@ class Toolbox:
                 "إجمالي الشهر الحالي": tot_a, "إجمالي شهر المقارنة": tot_b, "الفرق الكلي": tot_a - tot_b,
                 "أكبر المساهمين في الفرق": top.to_dict("records"),
                 "عكس الاتجاه": t[(t["الفرق"] * (tot_a - tot_b)) < 0].head(5).to_dict("records")}, top.set_index("الاسم")
+
+    def forecast(self, portfolio=None, months=3):
+        pid = self.pid(portfolio)
+        h = max(1, min(int(months or 3), 6))
+        r = FC.forecast(E.build_series(self.f, pid, self.asof)["collected"], h)
+        if r is None:
+            raise ValueError("تاريخ المحفظة أقل من 8 شهور، مش كفاية للتوقّع.")
+        t = r["fc"].copy()
+        t.index = [E.ym(i) for i in t.index]
+        t.columns = ["المتوقّع", "أقل", "أعلى"]
+        return {"المحفظة": self.names[pid], "التوقّع": t.reset_index().rename(columns={"index": "الشهر"}).to_dict("records"),
+                "متوسط آخر 3 شهور": float(r["hist"].iloc[-3:].mean()), "أوزان النماذج": r["weights"],
+                "خطأ الشهر الجاي في الاختبار %": r["acc"][0] * 100}, t
+
+    def payment_drivers(self, top=6):
+        if not self.D:
+            raise ValueError("النموذج لسه متدرّبش. افتح صفحة مين بيدفع؟ ودوس تدريب سريع.")
+        feats = []
+        for f in [x for x in self.D["features"] if not x["leak"]][:int(top or 6)]:
+            t = f["table"]
+            feats.append({"الحقل": f["label"], "IV": round(f["iv"], 3), "القوة": DR.iv_label(f["iv"]),
+                          "الفئات": [{"الفئة": str(i), "نسبة المطالبات %": round(r["share"], 1), "نسبة السداد %": round(r["rate"], 1),
+                                      "مقارنة بالمتوسط": round(r["lift"], 2)} for i, r in t.iterrows()]})
+        cap = self.D.get("capture")
+        p20 = DR.capture_at(cap, 20) if cap is not None else (None, None)
+        tab = pd.DataFrame([{"الحقل": f["الحقل"], "IV": f["IV"], "القوة": f["القوة"]} for f in feats]).set_index("الحقل")
+        return {"حجم التدريب": self.D["n"], "نسبة السداد العامة %": self.D["rate0"] * 100, "AUC": self.D["auc"],
+                "أعلى 20% بالنموذج بيمسكوا من الدافعين %": p20[0], "الحقول": feats,
+                "حقول اتشالت (تسريب)": [f["label"] for f in self.D["features"] if f["leak"]]}, tab
 
     def amount_buckets(self, portfolio=None, kind="debt", start=None, end=None):
         pid = self.pid(portfolio)

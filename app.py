@@ -1,12 +1,17 @@
 import json
 import os
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
 import ai as AI
+import assign as AS
 import buckets as BK
+import claims as CL
 import data
+import drivers as DR
+import forecast as FC
 import engine as E
 import insights as I
 import pace as P
@@ -25,7 +30,8 @@ DEFAULT_STATES = ["accounting_approval", "supervisor_approval"]
 DEFAULT_COLOR = "#0A7A74"
 DEBT_EDGES = "1000, 3000, 5000, 10000, 20000, 50000"
 PAY_EDGES = "100, 250, 500, 1000, 2500, 5000"
-PAGES = ["نظرة عامة", "التنبيهات", "نبض الشهر", "شركة", "فئات المديونية", "مقارنة فترات", "اسأل بياناتك"]
+PAGES = ["نظرة عامة", "التنبيهات", "نبض الشهر", "تحليل الإسناد", "مين بيدفع؟", "التوقعات", "شركة",
+         "فئات المديونية", "مقارنة فترات", "اسأل بياناتك"]
 # ===================================
 
 st.set_page_config(page_title="صحة التحصيل", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
@@ -75,6 +81,51 @@ def fetch_links():
 @st.cache_data(ttl=1800, show_spinner="جاري سحب فئات المبالغ من Odoo...")
 def fetch_buckets(states, debt_edges, pay_edges, link):
     return data.fetch_buckets(get_odoo(), states, debt_edges, pay_edges, link)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_lead_fields():
+    return CL.lead_fields(get_odoo())
+
+
+@st.cache_data(ttl=1800, show_spinner="جاري سحب أيام الإسناد...")
+def fetch_assign_days(since):
+    return CL.fetch_assign_days(get_odoo(), since)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_batch_pays(link, states, pid, start, end):
+    return CL.fetch_batch_payments(get_odoo(), link, states, pid, start, end)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_batch_prof(field, pid, start, end):
+    meta = {m["name"]: m for m in fetch_lead_fields()}.get(field, {})
+    return CL.fetch_batch_profile(get_odoo(), field, pid, start, end, meta.get("type"), meta.get("selection"))
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False, max_entries=6)
+def run_training(link, states, pids, d_from, d_to, horizon, limit, field_names, debt_edges):
+    metas = [m for m in fetch_lead_fields() if m["name"] in field_names]
+    od = get_odoo()
+    smp = CL.fetch_sample(od, metas, pids, d_from, d_to, limit)
+    if smp.empty:
+        return None
+    pays = CL.fetch_payments_for(od, link, smp["lead_id"].tolist(), states)
+    df = DR.build_label(smp, pays, horizon)
+    if df.empty:
+        return None
+    res = DR.train(df, metas, debt_edges)
+    res["metas"] = metas
+    res["params"] = {"pids": pids, "from": d_from, "to": d_to, "horizon": horizon}
+    return res
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_open_claims(field_names, pids, d_from, limit):
+    metas = [m for m in fetch_lead_fields() if m["name"] in field_names]
+    today = pd.Timestamp.today().normalize() + pd.Timedelta(days=1)
+    return CL.fetch_sample(get_odoo(), metas, pids, d_from, today, limit, extra=("name", "debitor_id"))
 
 
 # ---------------------------------------------------------------- الهيدر + زرار الإعدادات
@@ -246,6 +297,28 @@ overview = E.evaluate_all(frames, asof, S)
 
 # ================================================================ نظرة عامة
 if view == "نظرة عامة":
+    hero_lines = []
+    try:
+        rf = FC.forecast(E.build_series(frames, E.ALL, asof)["collected"], 2)
+    except Exception:  # noqa: BLE001
+        rf = None
+    Xo = load_extra()
+    if Xo is not None and not Xo["daily"].empty:
+        cm = P.months_available(Xo["daily"])[-1]
+        po = P.pace(Xo["daily"], Xo["entry"], E.ALL, cm, P.default_day(Xo["daily"], cm), 6)
+        if po["vs_avg"] is not None:
+            hero_lines.append(f"<b>{P.mlabel(cm, False)}</b> لحد يوم {po['day']}: {U.fm(po['cum'])}، "
+                              f"{'أعلى' if po['vs_avg'] >= 0 else 'أقل'} من المعتاد في نفس المدة بـ {abs(po['vs_avg']) * 100:.0f}%"
+                              + (f"، ومتوقّع يقفل على <b>{U.fm(po['forecast'])}</b>." if po["forecast"] else "."))
+    if rf is not None:
+        nm = [m for m in rf["fc"].index if Xo is None or Xo["daily"].empty or m > P.months_available(Xo["daily"])[-1]]
+        if nm:
+            hero_lines.append(f"توقّع <b>{P.mlabel(nm[0], False)}</b>: {U.fm(rf['fc'].loc[nm[0], 'mid'])} "
+                              f"(بين {U.fm(rf['fc'].loc[nm[0], 'lo'])} و{U.fm(rf['fc'].loc[nm[0], 'hi'])}).")
+    cnt_ = overview[overview.pid != E.ALL].level.value_counts()
+    hero_lines.append(f"{int(cnt_.get('red', 0))} محفظة في تراجع و{int(cnt_.get('green', 0))} ماشية فوق المعتاد. "
+                      "التفاصيل في التنبيهات، وتحليل الإسناد، ومين بيدفع؟")
+    show(U.hero(f"ملخص للإدارة · {pd.Timestamp.today().strftime('%d/%m/%Y')}", hero_lines))
     top = overview[overview.pid == E.ALL]
     counts = overview[overview.pid != E.ALL].level.value_counts()
     if not top.empty:
@@ -674,6 +747,305 @@ elif view == "فئات المديونية":
          'الكفاءة = نصيب الفئة من التحصيل ÷ نصيبها من المديونية (أكبر من 1 = الفئة بتجيب أكتر من حجمها). '
          'تقدر تغيّر حدود الفئات من ⚙️ الإعدادات ← فئات المبالغ.</p>')
 
+# ================================================================ تحليل الإسناد
+elif view == "تحليل الإسناد":
+    if SNAPSHOT:
+        st.info("تحليل الإسناد محتاج اتصال مباشر بـ Odoo.")
+        st.stop()
+    if not link:
+        show(U.card("<p class='note' style='font-size:14px;color:var(--ink)'>تحليل الإسناد محتاج حقل يربط الدفعة بالمطالبة "
+                    "(عشان نعرف كل دفعة تبع أنهي إسناد). اختاره من ⚙️ الإعدادات ← فئات المبالغ.</p>", "مفيش ربط بين الدفعة والمطالبة"))
+        st.stop()
+    c1, c2, c3, c4 = st.columns([1.6, 1, 1, 1.2], gap="medium")
+    pid = pid_select(c1)
+    lookback = c2.selectbox("الفترة", [90, 180, 365], index=1, format_func=lambda d: f"آخر {d} يوم")
+    horizon = c3.selectbox("نتابع كل إسناد لحد", [30, 60, 90], index=1, format_func=lambda d: f"يوم {d}")
+    with c4:
+        with st.popover("إعدادات الدُفعات", use_container_width=True):
+            gap = st.slider("أيام الإسناد اللي بينها فرق ≤ كام يوم تبقى نفس الدُفعة", 0, 7, 3)
+            min_claims = st.number_input("أقل عدد مطالبات للدُفعة", 1, 100000, 50, step=10)
+            max_b = st.slider("أقصى عدد دُفعات في العرض", 3, 12, 6)
+    since = (pd.Timestamp.today().normalize() - pd.Timedelta(days=lookback)).strftime("%Y-%m-%d")
+    try:
+        days_df = fetch_assign_days(since)
+    except Exception as ex:  # noqa: BLE001
+        st.error(f"تعذّر سحب أيام الإسناد: {ex}")
+        st.stop()
+    batches = AS.detect_batches(days_df, pid, gap, min_claims).tail(max_b).reset_index(drop=True)
+    if batches.empty:
+        st.info("مفيش دُفعات إسناد بالحجم ده في الفترة دي. جرّب تقلّل أقل عدد مطالبات من إعدادات الدُفعات.")
+        st.stop()
+    pays = {}
+    with st.spinner("جاري حساب سداد كل دُفعة..."):
+        for _, b in batches.iterrows():
+            pays[int(b["bid"])] = fetch_batch_pays(link, tuple(sorted(states)), None if pid == E.ALL else int(pid),
+                                                   b["start"].strftime("%Y-%m-%d"), b["end"].strftime("%Y-%m-%d"))
+    cv = AS.curves(batches, pays, horizon)
+    max_k = max(c["avail"] for c in cv.values())
+    k = st.slider("عدد الأيام من بداية الإسناد", 1, int(max_k), int(min(max_k, cv[int(batches["bid"].iloc[-1])]["avail"]
+                                                                       if int(batches["bid"].iloc[-1]) in cv else max_k)))
+    t = AS.at_day(batches, cv, k)
+    show(U.verdict(f"تحليل الإسناد · {names[pid]}",
+                   [" · ".join(f"{r['label']}: {r['start'].strftime('%d/%m')} – {r['end'].strftime('%d/%m')}" for _, r in batches.iterrows())]
+                   + AS.sentences(t, cv, k), "new"))
+    show(U.batch_cards(t.to_dict("records"), int(t["bid"].iloc[-1])))
+    mode = segmented("العرض", ["amount", "pct", "per1k"], "as_mode",
+                     lambda x: {"amount": "المبلغ التراكمي", "pct": "% من مديونية الدُفعة",
+                                "per1k": "لكل 1000 مطالبة"}[x])
+    series = []
+    for bid in reversed(batches["bid"].tolist()):
+        c = cv.get(int(bid))
+        if c is None:
+            continue
+        vals = c["cum"][:k]
+        if mode == "pct":
+            vals = vals / c["debt"] * 100 if c["debt"] else vals * np.nan
+        elif mode == "per1k":
+            vals = vals / c["n"] * 1000 if c["n"] else vals * np.nan
+        series.append((batches.set_index("bid").loc[bid, "label"], [None if pd.isna(v) else float(v) for v in vals]))
+    c1, c2 = st.columns([1.4, 1], gap="medium")
+    with c1:
+        fmt_ = (lambda v: f"{v:.2f}%") if mode == "pct" else U.fm
+        show(U.card(U.cumulative(series, None, W=820, H=380, tip_fmt=fmt_), "تراكم التحصيل من يوم بداية كل إسناد",
+                    "الخط الملوّن = آخر إسناد. % من المديونية بتشيل فرق حجم الدُفعات وبتقارن الجودة بإنصاف."))
+    with c2:
+        labs = [r["الإسناد"] for _, r in t.iterrows()]
+        show(U.card(U.bars(labs, t["من المديونية %"].tolist(), {len(labs) - 1}, W=560, H=380,
+                           value_fmt=lambda v: f"{v:.2f}%",
+                           sub=[f"{U.short(x)} ريال" for x in t["المحصّل"]]),
+                    f"نسبة التحصيل من المديونية لحد يوم {k}"))
+    rows = []
+    for d in range(1, k + 1):
+        cells = []
+        vals = []
+        for _, b in batches.iterrows():
+            c = cv.get(int(b["bid"]))
+            if c is None or d > c["avail"]:
+                cells.append("—")
+                vals.append(-1)
+                continue
+            a, n = c["daily"][d - 1], c["daily_n"][d - 1]
+            vals.append(a)
+            cells.append(f"{U.num(f'{int(n)} / {U.fm(a)}')}")
+        mx = max(vals)
+        cells = [f"<b>{x}</b>" if v == mx and mx > 0 else x for x, v in zip(cells, vals)]
+        rows.append([f"يوم {d}"] + cells)
+    show(U.card(U.table([("اليوم", False)] + [(b, True) for b in batches["label"]], rows),
+                "تفصيل يوم بيوم", "كل خانة: عدد عمليات السداد / المبلغ. أعلى مبلغ في اليوم بالخط العريض."))
+    # ---- ليه إسناد أحسن من إسناد؟
+    try:
+        lf = [m for m in fetch_lead_fields() if m["type"] in ("selection", "many2one", "boolean") and not m["leak_name"]]
+    except Exception:  # noqa: BLE001
+        lf = []
+    if lf and len(t) >= 2:
+        lab_of = {m["name"]: m["label"] for m in lf}
+        pick = st.multiselect("قارن تكوين الدُفعات حسب (حقول من المطالبة)", [m["name"] for m in lf],
+                              default=[n for n in (st.session_state.get("dr_res") or {}).get("used", [])
+                                       if n in lab_of][:3] or [m["name"] for m in lf][:3],
+                              format_func=lambda n: lab_of.get(n, n), max_selections=6, key="as_prof")
+        full = t[t["كامل"]] if t["كامل"].any() else t
+        best_l = full.loc[full["من المديونية %"].idxmax(), "الإسناد"]
+        worst_l = full.loc[full["من المديونية %"].idxmin(), "الإسناد"]
+        prof = {}
+        cols_ = st.columns(2, gap="medium")
+        for i, f in enumerate(pick):
+            parts = {}
+            for _, b in batches.iterrows():
+                pr = fetch_batch_prof(f, None if pid == E.ALL else int(pid), b["start"].strftime("%Y-%m-%d"),
+                                      b["end"].strftime("%Y-%m-%d"))
+                if not pr.empty:
+                    parts[b["label"]] = pr.set_index("value")["n"] / pr["n"].sum() * 100
+            if not parts:
+                continue
+            tab = pd.DataFrame(parts).T.fillna(0)
+            tab = tab[tab.mean().sort_values(ascending=False).index[:7]]
+            prof[lab_of[f]] = tab
+            with cols_[i % 2]:
+                show(U.card(U.heat(tab, first_col="الإسناد"), f"تكوين الدُفعات حسب {lab_of[f]}",
+                            "نسبة كل قيمة من مطالبات الدُفعة"))
+        ins = AS.composition_insight(prof, best_l, worst_l)
+        if ins:
+            show(U.verdict(f"إيه الفرق بين أحسن دُفعة ({best_l}) وأضعف دُفعة ({worst_l})؟", ins, "new"))
+    show('<p class="note">الدُفعة = أيام إسناد متتالية لنفس المحفظة (الفرق بينها ≤ أيام الإعداد). يوم 1 = أول يوم إسناد في الدُفعة. '
+         'المحصّل = الدفعات على مطالبات الدُفعة دي بس (عن طريق ربط الدفعة بالمطالبة)، بالحالات المختارة كتحصيل.</p>')
+
+# ================================================================ مين بيدفع؟
+elif view == "مين بيدفع؟":
+    if SNAPSHOT or not link:
+        show(U.card("<p class='note' style='font-size:14px;color:var(--ink)'>النموذج محتاج اتصال مباشر بـ Odoo وحقل ربط الدفعة "
+                    "بالمطالبة (⚙️ الإعدادات ← فئات المبالغ).</p>", "مين بيدفع؟"))
+        st.stop()
+    try:
+        lf = fetch_lead_fields()
+    except Exception as ex:  # noqa: BLE001
+        st.error(f"مقدرتش أقرا حقول المطالبة: {ex}")
+        st.stop()
+    show(U.hero("مين بيدفع؟ النموذج بيتعلّم من حقول المطالبة نفسها",
+                ["بياخد عيّنة مطالبات اتسندت قبل كده، ويشوف مين دفع منهم خلال فترة محددة، ويحسب تأثير كل حقل "
+                 "(الجنسية، عمر الدين، أرقام التواصل، حالة الخدمة، المدينة… أي حقل موجود في Odoo).",
+                 "وبعدين يرتّب المطالبات المفتوحة حسب احتمال السداد، عشان الفريق يبدأ بالأهم."]))
+    lab_of = {m["name"]: m["label"] for m in lf}
+    pf_opts = [p_ for p_ in overview.pid if p_ != E.ALL]
+    c1, c2, c3, c4 = st.columns([2, 1.2, 1, 1], gap="medium")
+    pids = c1.multiselect("المحافظ (فاضي = الكل)", pf_opts, format_func=lambda p_: names.get(p_, str(p_)), key="dr_pids")
+    win = c2.selectbox("مطالبات اتسندت في", [180, 365, 730], index=1, format_func=lambda d: f"آخر {d} يوم")
+    horizon = c3.selectbox("دفع خلال", [30, 60, 90], index=1, format_func=lambda d: f"{d} يوم")
+    limit = c4.selectbox("حجم العيّنة", [5000, 10000, 20000, 40000], index=1, format_func=lambda n: f"{n:,} مطالبة")
+    default_f = [m["name"] for m in lf if not m["leak_name"]][:30]
+    with st.expander(f"الحقول اللي النموذج هيتعلّم منها ({len(default_f)} حقل افتراضياً من {len(lf)})"):
+        fsel = st.multiselect("الحقول", [m["name"] for m in lf], default=default_f,
+                              format_func=lambda n: f"{lab_of.get(n, n)} ({n})", key="dr_fields")
+        st.caption("الحقول اللي اسمها بيقول إنها بتتحدّث بعد السداد (مدفوع، متبقي، مرحلة…) مش متعلّمة افتراضياً. "
+                   "وحتى لو اخترتها، النموذج بيكشف التسريب من البيانات ويشيلها.")
+    d_to = (pd.Timestamp.today().normalize() - pd.Timedelta(days=horizon)).strftime("%Y-%m-%d")
+    d_from = (pd.Timestamp.today().normalize() - pd.Timedelta(days=win + horizon)).strftime("%Y-%m-%d")
+    params = (link, tuple(sorted(states)), tuple(sorted(pids)), d_from, d_to, horizon, limit, tuple(sorted(fsel)),
+              tuple(debt_edges))
+    if st.button("🚀 تدريب سريع", type="primary", use_container_width=True):
+        with st.spinner("بسحب العيّنة من Odoo وبتعلّم... (أول مرة ممكن تاخد دقيقة)"):
+            try:
+                st.session_state["dr_res"] = run_training(*params)
+                st.session_state["dr_params"] = params
+            except Exception as ex:  # noqa: BLE001
+                st.error(f"التدريب وقف: {ex}")
+    res = st.session_state.get("dr_res")
+    if res is None:
+        st.info("اختار الإعدادات ودوس 🚀 تدريب سريع. النتيجة بتتحفظ 12 ساعة لأي حد يفتح الصفحة بنفس الإعدادات.")
+        st.stop()
+    if st.session_state.get("dr_params") != params:
+        st.caption("⚠️ النتيجة اللي قدامك من إعدادات قديمة. دوس تدريب تاني عشان تتحدّث.")
+    show(U.verdict("إيه اللي بيأثر على السداد؟", DR.sentences(res), "good" if res["capture"] is not None else "flat"))
+    cap = res["capture"]
+    p10 = DR.capture_at(cap, 10) if cap is not None else (None, None)
+    p20 = DR.capture_at(cap, 20) if cap is not None else (None, None)
+    show(U.kpis([
+        ("حجم التدريب", U.num(U.fm(res["n"])), f"{res['rate0'] * 100:.1f}% منهم دفعوا خلال {res['params']['horizon']} يوم"),
+        ("دقة الترتيب (AUC)", U.num(f"{res['auc']:.2f}" if pd.notna(res["auc"]) else "—"),
+         "0.5 عشوائي · 0.7 كويس · 0.8+ ممتاز"),
+        ("أعلى 10% بالنموذج", U.num(f"{p10[0]:.0f}%" if p10[0] else "—"), "من كل الدافعين"),
+        ("أعلى 20% بالنموذج", U.num(f"{p20[0]:.0f}%" if p20[0] else "—"),
+         f"من الدافعين و{p20[1]:.0f}% من المبالغ" if p20[1] else ""),
+    ]))
+    c1, c2 = st.columns([1, 1], gap="medium")
+    with c1:
+        items = []
+        for f in res["features"][:18]:
+            tone = "flat" if f["leak"] else ("good" if f["iv"] >= 0.1 else ("new" if f["iv"] >= 0.02 else "flat"))
+            sub = U.pill("تسريب؟", "warn") if f["leak"] else U.pill(DR.iv_label(f["iv"]), tone)
+            items.append((f["label"], min(f["iv"], 2.0), tone, sub))
+        show(U.card(U.hbars(items), "قوة تأثير كل حقل على السداد (IV)",
+                    "أقل من 0.02 ضعيف · 0.02–0.1 متوسط · 0.1–0.3 قوي · أكبر من 0.3 قوي جداً"))
+    with c2:
+        if cap is not None:
+            show(U.card(U.capture_chart(cap), "لو اشتغلنا بترتيب النموذج، هنمسك كام؟",
+                        "على 25% من البيانات النموذج ماشافهاش وهو بيتعلّم"))
+    good_feats = [f for f in res["features"] if not f["leak"]][:8]
+    cols_ = st.columns(2, gap="medium")
+    for i, f in enumerate(good_feats):
+        with cols_[i % 2]:
+            show(U.card(U.lift_table(f["table"]), f"{f['label']} · IV {f['iv']:.2f}",
+                        f"نسبة السداد في كل فئة مقارنة بالمتوسط ({res['rate0'] * 100:.1f}%)"))
+    # ---- ترتيب المطالبات المفتوحة
+    if res.get("model"):
+        show('<div class="card" style="margin-bottom:8px"><h3>قايمة الأولوية: المطالبات المفتوحة مرتبة باحتمال السداد</h3>'
+             '<div class="s" style="margin:0">مطالبات اتسندت حديثاً ومحدش دفع عليها لسه. ابدأوا من فوق.</div></div>')
+        oc1, oc2 = st.columns([1, 3])
+        recent = oc1.selectbox("اتسندت في", [30, 60, 90], index=1, format_func=lambda d: f"آخر {d} يوم")
+        if oc2.button("رتّب المطالبات المفتوحة", use_container_width=True):
+            with st.spinner("بسحب المطالبات وبرتّبها..."):
+                try:
+                    used = res["model"]["feats"]
+                    meta_used = tuple(sorted(n for n in used if n != "amount"))
+                    oc = fetch_open_claims(meta_used, tuple(sorted(pids)),
+                                           (pd.Timestamp.today().normalize() - pd.Timedelta(days=recent)).strftime("%Y-%m-%d"),
+                                           20000)
+                    if not oc.empty:
+                        pays_o = CL.fetch_payments_for(get_odoo(), link, oc["lead_id"].tolist(), states)
+                        oc = oc[~oc["lead_id"].isin(set(pays_o["lead_id"]))].copy()
+                        oc["احتمال السداد %"] = DR.score(res, oc) * 100
+                        st.session_state["dr_open"] = oc.sort_values("احتمال السداد %", ascending=False)
+                except Exception as ex:  # noqa: BLE001
+                    st.error(f"تعذّر الترتيب: {ex}")
+        oc = st.session_state.get("dr_open")
+        if oc is not None and not oc.empty:
+            top_ = oc.head(150)
+            rows = [[U.num(r["_name"] or r["lead_id"]), U.e(r["_debitor_id"]), U.e(names.get(r["pid"], "")),
+                     U.num(U.fm(r["amount"])), U.num(f"{r['احتمال السداد %']:.1f}%"),
+                     U.pill("عالي" if r["احتمال السداد %"] >= res["rate0"] * 200 else
+                            ("متوسط" if r["احتمال السداد %"] >= res["rate0"] * 100 else "منخفض"),
+                            "good" if r["احتمال السداد %"] >= res["rate0"] * 200 else
+                            ("warn" if r["احتمال السداد %"] >= res["rate0"] * 100 else "flat"))]
+                    for _, r in top_.iterrows()]
+            show(U.card(U.table([("المطالبة", False), ("المدين", False), ("المحفظة", False), ("المديونية", True),
+                                 ("احتمال السداد", True), ("الأولوية", False)], rows),
+                        f"أعلى {len(top_)} من {len(oc):,} مطالبة مفتوحة"))
+            exp = oc.rename(columns={"_name": "المطالبة", "_debitor_id": "المدين", "amount": "المديونية"})
+            exp["المحفظة"] = exp["pid"].map(names)
+            st.download_button("⬇️ تنزيل القايمة كاملة (CSV)", exp[["lead_id", "المطالبة", "المدين", "المحفظة", "المديونية",
+                                                                  "احتمال السداد %"]].to_csv(index=False).encode("utf-8-sig"),
+                               "priority_list.csv", "text/csv", use_container_width=True)
+    show('<p class="note">IV (Information Value) هو مقياس بنوك الائتمان لقوة تأثير المتغير. النموذج Logistic على WOE '
+         '(نفس فكرة بطاقات التقييم). الأرقام علاقات في البيانات ومش إثبات سبب: لو فئة بتدفع أكتر، ده معناه إنها أولى بالمجهود، '
+         'مش إن الحقل نفسه هو اللي بيخلّيها تدفع.</p>')
+
+# ================================================================ التوقعات
+elif view == "التوقعات":
+    c1, c2 = st.columns([2, 1], gap="medium")
+    pid = pid_select(c1)
+    h = c2.selectbox("كام شهر قدام", [3, 6], format_func=lambda n: f"{n} شهور")
+    df = E.build_series(frames, pid, asof)
+    r = FC.forecast(df["collected"], h) if not df.empty else None
+    if r is None:
+        st.info("المحفظة دي تاريخها أقل من 8 شهور، مش كفاية لتوقّع محترم.")
+        st.stop()
+    X = load_extra()
+    now_line = []
+    if X is not None and not X["daily"].empty:
+        cm = P.months_available(X["daily"])[-1]
+        if cm in r["fc"].index:
+            pr = P.pace(X["daily"], X["entry"], pid, cm, P.default_day(X["daily"], cm), 6)
+            if pr["forecast"]:
+                now_line.append(f"الشهر الجاري ({P.mlabel(cm, False)}) من نبض الشهر الفعلي: متوقّع يقفل على "
+                                f"<b>{U.fm(pr['forecast'])}</b> (بين {U.fm(pr['fc_low'])} و{U.fm(pr['fc_high'])})، "
+                                f"والنموذج الشهري كان متوقّع {U.fm(r['fc'].loc[cm, 'mid'])}.")
+    show(U.verdict(f"توقّع التحصيل · {names[pid]}", FC.sentences(r, P.mlabel) + now_line, "new"))
+    hist = r["hist"].tail(24)
+    show(U.card(U.fc_chart([mlab(m, 24) for m in hist.index], hist.tolist(), [mlab(m, 24) for m in r["fc"].index],
+                           r["fc"]["mid"].tolist(), r["fc"]["lo"].tolist(), r["fc"]["hi"].tolist()),
+                "التحصيل الشهري والتوقّع", "المنطقة المظللة = المدى المتوقّع (80%) محسوب من أخطاء النموذج على الماضي"))
+    c1, c2 = st.columns([1.2, 1], gap="medium")
+    with c1:
+        rows = [[P.mlabel(m), U.num(U.fm(x["mid"])), U.num(U.fm(x["lo"])), U.num(U.fm(x["hi"])),
+                 U.num(f"±{r['acc'][i] * 100:.0f}%")] for i, (m, x) in enumerate(r["fc"].iterrows())]
+        show(U.card(U.table([("الشهر", False), ("المتوقّع", True), ("أقل", True), ("أعلى", True),
+                             ("خطأ الاختبار", True)], rows), "أرقام التوقّع"))
+    with c2:
+        rows = [[U.e(k), U.num(f"{r['weights'].get(k, 0) * 100:.0f}%"),
+                 U.num(f"±{r['mape'][k] * 100:.0f}%" if pd.notna(r["mape"][k]) else "—")] for k in FC.MODELS]
+        show(U.card(U.table([("النموذج", False), ("الوزن", True), ("خطأ الشهر الجاي", True)], rows),
+                    "النماذج المستخدمة", "كل نموذج وزنه على قد دقته في الاختبار على آخر 6 شهور"))
+    # ---- كل المحافظ
+    rows, tot_next = [], 0.0
+    for _, o in overview[(overview.pid != E.ALL) & (~overview.level.isin(["dormant"]))].iterrows():
+        dd = E.build_series(frames, o["pid"], asof)
+        rr = FC.forecast(dd["collected"], 2) if not dd.empty else None
+        if rr is None:
+            continue
+        nx = rr["fc"]["mid"].iloc[0]
+        l3 = rr["hist"].iloc[-3:].mean()
+        ch = nx / l3 - 1 if l3 else np.nan
+        tot_next += nx
+        rows.append((nx, [U.e(o["name"]), U.num(U.fm(l3)), U.num(U.fm(nx)),
+                          f'<span class="t-{U.tone_of(ch)}">{U.num(U.pct(ch * 100))}</span>',
+                          U.num(U.fm(rr["fc"]["mid"].iloc[1])), U.num(f"±{rr['acc'][0] * 100:.0f}%"),
+                          U.pill("طالع" if ch >= 0.05 else ("نازل" if ch <= -0.05 else "ثابت"), U.tone_of(ch))]))
+    rows.sort(key=lambda x: -x[0])
+    if rows:
+        show(U.card(U.table([("المحفظة", False), ("متوسط آخر 3", True), (P.mlabel(r["fc"].index[0], False), True),
+                             ("عن آخر 3", True), (P.mlabel(r["fc"].index[1], False) if len(r["fc"]) > 1 else "بعده", True),
+                             ("دقة", True), ("الاتجاه", False)], [x[1] for x in rows]),
+                    f"توقّع كل المحافظ · المجموع {U.fm(tot_next)}", "مرتبة من الأكبر للأصغر"))
+
 # ================================================================ اسأل بياناتك
 elif view == "اسأل بياناتك":
     if not ai_chain:
@@ -692,7 +1064,7 @@ elif view == "اسأل بياناتك":
             "اسأل بياناتك محتاجة مفتاح مجاني واحد على الأقل", "Groq لوحده كفاية للبداية، والباقي احتياطي"))
         st.stop()
     X = load_extra() or data.empty_extra()
-    tb = AI.Toolbox(frames, X, S, asof, frames["names"], buckets=load_buckets())
+    tb = AI.Toolbox(frames, X, S, asof, frames["names"], buckets=load_buckets(), drivers=st.session_state.get("dr_res"))
     dmin = X["daily"]["date"].min() if not X["daily"].empty else None
     ctx = dict(company=company, today=pd.Timestamp.today().strftime("%Y-%m-%d"), asof=E.ym(asof),
                daily_from=dmin.strftime("%Y-%m-%d") if dmin is not None else "غير متاحة",

@@ -110,7 +110,7 @@ color:var(--ink)!important;border-color:var(--line)!important}}
 .chip{{display:inline-flex;gap:6px;align-items:center;font-size:12.5px;color:var(--muted);background:var(--surf);
 border:1px solid var(--line);border-radius:999px;padding:4px 12px}}
 .chip i{{width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block}}
-.card{{background:var(--surf);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 14px;color:var(--ink)}}
+.card{{background:var(--surf);border:1px solid var(--line);border-radius:16px;padding:18px 20px;margin:0 0 14px;color:var(--ink);max-width:100%;overflow-x:auto}}
 .card h3{{font-size:16.5px;font-weight:700;margin:0 0 2px;padding:0;color:var(--ink)}}
 .card .s{{font-size:13px;color:var(--muted);margin:0 0 12px}}
 .verdict{{display:flex;gap:16px;align-items:stretch}}
@@ -164,6 +164,16 @@ background:var(--accent-soft);color:var(--accent);font-weight:700;display:flex;a
 .agrp h4{{margin:0 0 8px;padding:0;font-size:15px;font-weight:700}}
 .agrp .it{{font-size:13.5px;line-height:1.75;padding:7px 0;border-bottom:1px dashed var(--line);color:var(--ink)}}
 .agrp .it:last-child{{border-bottom:0}}
+.bcards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:0 0 14px}}
+.bc{{background:var(--surf);border:1px solid var(--line);border-radius:14px;padding:12px 14px;border-top:4px solid #B4C1C8}}
+.bc.on{{border-top-color:var(--accent);background:linear-gradient(180deg,var(--accent-soft),var(--surf) 40%)}}
+.bc .h{{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--muted)}}
+.bc .h b{{font-size:14.5px;color:var(--ink)}}
+.bc .big{{font-size:22px;font-weight:700;margin:6px 0 8px}}
+.bc .r{{display:flex;justify-content:space-between;font-size:12.5px;padding:3px 0;border-bottom:1px dashed var(--line);color:var(--muted)}}
+.bc .r span:last-child{{color:var(--ink);font-weight:600}}
+.hero{{background:linear-gradient(120deg,var(--accent),#0B4F4B);color:#fff;border-radius:18px;padding:20px 24px;margin:0 0 14px}}
+.hero h2{{font-size:20px;margin:0 0 6px;padding:0;color:#fff}} .hero p{{margin:4px 0;opacity:.92;font-size:14px;line-height:1.8}}
 @media (max-width:1100px){{.alist{{grid-template-columns:1fr}}}}
 @media (max-width:820px){{.kpis{{grid-template-columns:repeat(2,minmax(0,1fr))}}.movers{{grid-template-columns:1fr}}
 .verdict .t{{font-size:18px}}}}
@@ -354,8 +364,8 @@ def grouped(labels, a, b, na="الفترة أ", nb="الفترة ب", W=720, H=2
             + legend([(na, "var(--accent)"), (nb, "#A0AFB8")]))
 
 
-def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)"):
-    """series: [(label, [31 قيمة أو None])]، أول واحدة هي الحالية."""
+def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)", xlab="يوم", tip_fmt=None):
+    """series: [(label, [قيم يومية أو None])]، أول واحدة هي الحالية (الملوّنة)."""
     if not series:
         return ""
     ml, mr, mt, mb = 46, 118, 14, 30
@@ -363,7 +373,8 @@ def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)"):
     mx = max(allv) if allv else 1.0
     step = _nice(mx / 4)
     top = np.ceil(mx / step) * step or 1.0
-    X = lambda i: ml + i / 30 * (W - ml - mr)  # noqa: E731
+    nd = max(len(vs) for _, vs in series)
+    X = lambda i: ml + i / max(nd - 1, 1) * (W - ml - mr)  # noqa: E731
     Y = lambda v: mt + (1 - v / top) * (H - mt - mb)  # noqa: E731
     g = []
     v = 0.0
@@ -371,8 +382,9 @@ def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)"):
         g.append(f'<line x1="{ml}" x2="{W - mr}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="{LINE}"/>')
         g.append(f'<text x="{ml - 8}" y="{Y(v) + 4:.1f}" text-anchor="end" font-size="11" fill="{MUTED}">{short(v)}</text>')
         v += step
-    for d in range(1, 32):
-        if d in (1, 5, 10, 15, 20, 25, 28, 31) or d == cut:
+    step_t = 5 if nd <= 35 else (10 if nd <= 70 else 15)
+    for d in range(1, nd + 1):
+        if d == 1 or d % step_t == 0 or d == nd or d == cut:
             g.append(f'<text x="{X(d - 1):.1f}" y="{H - 10}" text-anchor="middle" font-size="11" '
                      f'fill="{INK if d == cut else MUTED}" font-weight="{700 if d == cut else 400}">{d}</text>')
     if cut:
@@ -402,11 +414,11 @@ def cumulative(series, cut=None, W=760, H=360, accent="var(--accent)"):
                  f'font-weight="{700 if cur else 500}" fill="{cols[0] if cur else MUTED}">'
                  f'{e(d["lab"])} ⁦{short(d["v"])}⁩</text>')
     # مناطق hover لكل يوم (tooltip بالقيم)
-    for i in range(31):
-        tip = [f"لحد يوم {i + 1}"] + [f"{lab}: {fm(vs[i])}" for lab, vs in series
-                                       if i < len(vs) and vs[i] is not None and not pd.isna(vs[i])]
+    for i in range(nd):
+        tip = [f"لحد {xlab} {i + 1}"] + [f"{lab}: {(tip_fmt or fm)(vs[i])}" for lab, vs in series
+                                         if i < len(vs) and vs[i] is not None and not pd.isna(vs[i])]
         if len(tip) > 1:
-            w = (W - ml - mr) / 30
+            w = (W - ml - mr) / max(nd - 1, 1)
             g.append(f'<rect x="{X(i) - w / 2:.1f}" y="{mt}" width="{w:.1f}" height="{H - mt - mb}" fill="transparent">'
                      f'<title>{e(chr(10).join(tip))}</title></rect>')
     return f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
@@ -478,3 +490,129 @@ def alert_groups(groups):
         out.append(f'<div class="agrp" style="border-top-color:{c}"><h4 style="color:{c}">{e(title)} '
                    f'<span class="pill p-{tone}">{len(items)}</span></h4>{body}</div>')
     return '<div class="alist">' + "".join(out) + "</div>"
+
+
+def fc_chart(hist_labels, hist, fc_labels, mid, lo, hi, W=1100, H=340):
+    """تاريخ (خط) + توقّع (خط متقطع) + مدى (منطقة)."""
+    n1, n2 = len(hist), len(mid)
+    n = n1 + n2
+    allv = [v for v in list(hist) + list(hi) if v is not None and not pd.isna(v)]
+    mx = max(allv) if allv else 1.0
+    step = _nice(mx / 4)
+    top = np.ceil(mx / step) * step or 1.0
+    ml, mr, mt, mb = 56, 20, 20, 34
+    X = lambda i: ml + i / max(n - 1, 1) * (W - ml - mr)  # noqa: E731
+    Y = lambda v: mt + (1 - v / top) * (H - mt - mb)  # noqa: E731
+    g = []
+    v = 0.0
+    while v <= top + 1e-6:
+        g.append(f'<line x1="{ml}" x2="{W - mr}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="{LINE}"/>')
+        g.append(f'<text x="{ml - 8}" y="{Y(v) + 4:.1f}" text-anchor="end" font-size="11" fill="{MUTED}">{short(v)}</text>')
+        v += step
+    x0 = X(n1 - 1)
+    g.append(f'<rect x="{x0:.1f}" y="{mt}" width="{W - mr - x0:.1f}" height="{H - mt - mb}" fill="var(--accent-soft)"/>')
+    g.append(f'<text x="{x0 + 8:.1f}" y="{mt + 14}" font-size="11.5" font-weight="700" fill="var(--accent)">التوقّع</text>')
+    band = [(X(n1 - 1), Y(hist[-1]))] + [(X(n1 + i), Y(hi[i])) for i in range(n2)] + \
+           [(X(n1 + i), Y(lo[i])) for i in range(n2 - 1, -1, -1)] + [(X(n1 - 1), Y(hist[-1]))]
+    g.append(f'<polygon points="{" ".join(f"{x:.1f},{y:.1f}" for x, y in band)}" fill="var(--accent)" opacity=".16"/>')
+    hp = " ".join(f"{X(i):.1f},{Y(v):.1f}" for i, v in enumerate(hist))
+    g.append(f'<polyline points="{hp}" fill="none" stroke="#5C717C" stroke-width="2.2" stroke-linejoin="round"/>')
+    fp = f"{X(n1 - 1):.1f},{Y(hist[-1]):.1f} " + " ".join(f"{X(n1 + i):.1f},{Y(v):.1f}" for i, v in enumerate(mid))
+    g.append(f'<polyline points="{fp}" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="7 5"/>')
+    labs = list(hist_labels) + list(fc_labels)
+    every = max(1, n // 14)
+    for i, lab in enumerate(labs):
+        if i % every == 0 or i >= n1:
+            g.append(f'<text x="{X(i):.1f}" y="{H - 10}" text-anchor="middle" font-size="10.5" '
+                     f'fill="{"var(--accent)" if i >= n1 else MUTED}" font-weight="{700 if i >= n1 else 400}">{e(lab)}</text>')
+    for i, v in enumerate(hist):
+        g.append(f'<circle cx="{X(i):.1f}" cy="{Y(v):.1f}" r="2.6" fill="#5C717C"><title>{e(labs[i])}: {fm(v)}</title></circle>')
+    for i, v in enumerate(mid):
+        g.append(f'<circle cx="{X(n1 + i):.1f}" cy="{Y(v):.1f}" r="5" fill="var(--accent)">'
+                 f'<title>{e(fc_labels[i])}: {fm(v)} (بين {fm(lo[i])} و{fm(hi[i])})</title></circle>')
+        g.append(f'<text x="{X(n1 + i):.1f}" y="{Y(hi[i]) - 8:.1f}" text-anchor="middle" font-size="12" font-weight="700" '
+                 f'fill="var(--accent)">{short(v)}</text>')
+    return f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
+
+
+def capture_chart(cap, W=620, H=320):
+    """منحنى الالتقاط: النموذج مقابل العشوائي."""
+    ml, mr, mt, mb = 44, 16, 16, 40
+    X = lambda v: ml + v / 100 * (W - ml - mr)  # noqa: E731
+    Y = lambda v: mt + (1 - v / 100) * (H - mt - mb)  # noqa: E731
+    g = []
+    for v in range(0, 101, 20):
+        g.append(f'<line x1="{ml}" x2="{W - mr}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="{LINE}"/>')
+        g.append(f'<text x="{ml - 6}" y="{Y(v) + 4:.1f}" text-anchor="end" font-size="11" fill="{MUTED}">{v}%</text>')
+        g.append(f'<text x="{X(v):.1f}" y="{H - 22}" text-anchor="middle" font-size="11" fill="{MUTED}">{v}%</text>')
+    g.append(f'<text x="{(ml + W - mr) / 2:.1f}" y="{H - 4}" text-anchor="middle" font-size="11.5" fill="{INK}">'
+             f'نسبة المطالبات اللي اشتغلنا عليها (مرتبة بالنموذج)</text>')
+    g.append(f'<line x1="{X(0)}" y1="{Y(0)}" x2="{X(100)}" y2="{Y(100)}" stroke="#A0AFB8" stroke-dasharray="5 5"/>')
+    sub = cap.iloc[::max(1, len(cap) // 200)]
+    for col, c, wdt in (("amount", "#A8691A", 2), ("payers", "var(--accent)", 3)):
+        pts = " ".join(f"{X(a):.1f},{Y(b):.1f}" for a, b in zip(sub["claims"], sub[col]))
+        g.append(f'<polyline points="{X(0)},{Y(0)} {pts}" fill="none" stroke="{c}" stroke-width="{wdt}"/>')
+    for p in (10, 20, 30):
+        r = cap[cap["claims"] >= p].iloc[0]
+        g.append(f'<circle cx="{X(p):.1f}" cy="{Y(r["payers"]):.1f}" r="4.5" fill="var(--accent)"/>')
+        g.append(f'<text x="{X(p) + 6:.1f}" y="{Y(r["payers"]) - 7:.1f}" font-size="11.5" font-weight="700" '
+                 f'fill="var(--accent)">{r["payers"]:.0f}%</text>')
+    return (f'<div class="chart"><svg viewBox="0 0 {W} {H}" font-family="{FONT}">{"".join(g)}</svg></div>'
+            + legend([("الدافعين", "var(--accent)"), ("المبالغ المسددة", "#A8691A"), ("عشوائي", "#A0AFB8")]))
+
+
+def hbars(items, fmt=lambda v: f"{v:.2f}", max_v=None):
+    """items: [(label, value, tone, sub_html)] أعمدة أفقية بالـ HTML (RTL)."""
+    mv = max_v or max([v for _, v, _, _ in items] + [1e-9])
+    rows = []
+    for lab, v, tone, sub in items:
+        w = max(1.5, v / mv * 100)
+        c = TONES[tone][0] if tone in TONES else "var(--accent)"
+        rows.append(f'<div style="display:grid;grid-template-columns:minmax(120px,30%) 1fr 90px;gap:10px;align-items:center;'
+                    f'padding:6px 0;border-bottom:1px dashed var(--line)"><div style="font-size:13.5px;font-weight:600">{e(lab)}'
+                    f'</div><div style="background:#F1F4F6;border-radius:6px;height:14px"><div style="width:{w:.1f}%;height:14px;'
+                    f'border-radius:6px;background:{c}"></div></div><div style="font-size:12.5px;text-align:left">'
+                    f'{num(fmt(v))} {sub or ""}</div></div>')
+    return "".join(rows)
+
+
+def lift_table(t):
+    """جدول فئات حقل: النسبة، معدل السداد بعمود، والـ Lift."""
+    mx = max(t["rate"].max(), 1e-9)
+    rows = []
+    for idx, r in t.iterrows():
+        lf = r["lift"]
+        tone = "good" if lf >= 1.2 else ("bad" if lf <= 0.8 else "flat")
+        c = TONES[tone][0]
+        bar = (f'<div style="background:#F1F4F6;border-radius:5px;height:12px;width:160px;display:inline-block;vertical-align:middle">'
+               f'<div style="width:{r["rate"] / mx * 100:.0f}%;height:12px;border-radius:5px;background:{c}"></div></div>')
+        rows.append([f"<b>{num(idx)}</b>", num(f"{r['n']:,.0f}"), num(f"{r['share']:.1f}%"),
+                     bar + " " + num(f"{r['rate']:.1f}%"), pill(f"×{lf:.2f}", tone), num(fm(r["paid"])),
+                     num(f"{r['recovery']:.2f}%" if pd.notna(r["recovery"]) else "—")])
+    return table([("الفئة", False), ("مطالبات", True), ("النسبة", True), ("نسبة اللي دفعوا", False),
+                  ("مقارنة بالمتوسط", False), ("المسدد", True), ("المسدد ÷ المديونية", True)], rows)
+
+
+def batch_cards(rows, hl_bid=None):
+    """rows: list of dicts من assign.at_day"""
+    out = []
+    for r in rows:
+        on = " on" if r["bid"] == hl_bid else ""
+        cmp_ = r.get("مقارنة بالأعلى %")
+        pv = r.get("من المديونية %")
+        pct_txt = f"{pv:.2f}%" if pv is not None and not pd.isna(pv) else "—"
+        out.append(
+            f'<div class="bc{on}"><div class="h"><b>{e(r["الإسناد"])}</b><span>من {r["البداية"].strftime("%d/%m")}</span></div>'
+            f'<div class="big">{num(fm(r["المحصّل"]))} <span style="font-size:12px;color:var(--muted)">ريال</span></div>'
+            f'<div class="r"><span>لحد يوم</span><span>{num(int(r["لحد يوم"]))}{"" if r["كامل"] else " (لسه)"}</span></div>'
+            f'<div class="r"><span>مطالبات / مديونية</span><span>{num(fm(r["مطالبات"]))} / {num(short(r["مديونية"]))}</span></div>'
+            f'<div class="r"><span>عمليات السداد</span><span>{num(fm(r["عمليات السداد"]))}</span></div>'
+            f'<div class="r"><span>متوسط السداد</span><span>{num(fm(r["متوسط السداد"]))}</span></div>'
+            f'<div class="r"><span>متوسط يومي</span><span>{num(fm(r["متوسط يومي"]))}</span></div>'
+            f'<div class="r"><span>من المديونية</span><span>{num(pct_txt)}</span></div>'
+            f'<div class="r"><span>مقارنة بالأعلى</span><span>{num(f"{cmp_:.0f}%" if cmp_ is not None and not pd.isna(cmp_) else "—")}</span></div></div>')
+    return '<div class="bcards">' + "".join(out) + "</div>"
+
+
+def hero(title, lines):
+    return f'<div class="hero"><h2>{e(title)}</h2>' + "".join(f"<p>{x}</p>" for x in lines) + "</div>"
