@@ -254,3 +254,28 @@ def big_single_jumps(coll: pd.DataFrame, pid: int, month, day: int, factor: floa
             out.append(f"{r['الموظف']}: {fm(r['الشهر الحالي'])} مقابل أعلى شهر سابق {fm(mx)} "
                        f"(غالباً دفعة أو دفعات كبيرة استثنائية، راجعها قبل ما تحكم).")
     return out
+
+
+# ---------------------------------------------------------------- مين السبب؟ (مساهمة كل محفظة/موظف في الفرق)
+def contributions(frame: pd.DataFrame, key: str, label_of, month_a, month_b, day: int, pid: int = ALL) -> pd.DataFrame:
+    """تحصيل كل محفظة (key='pid') أو موظف (key='collector_id') من يوم 1 لحد يوم X في شهرين،
+    والفرق، ونصيب كل واحد من الفرق الكلي. month_a = الشهر الحالي، month_b = الشهر اللي بنقارن بيه."""
+    cols = ["الاسم", "الشهر الحالي", "شهر المقارنة", "الفرق", "التغير %", "من الفرق الكلي %"]
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=cols)
+    f = frame if (pid == ALL or key == "pid") else frame[frame.pid == pid]
+    out = {}
+    for tag, m in (("a", mstart(month_a)), ("b", mstart(month_b))):
+        d = min(int(day), dim(m))
+        x = f[(f["date"] >= m) & (f["date"] <= m + pd.Timedelta(days=d - 1))]
+        out[tag] = x.groupby(key)["amount"].sum()
+    t = pd.DataFrame({"الشهر الحالي": out["a"], "شهر المقارنة": out["b"]}).fillna(0.0)
+    if t.empty:
+        return pd.DataFrame(columns=cols)
+    t["الفرق"] = t["الشهر الحالي"] - t["شهر المقارنة"]
+    t["التغير %"] = (t["الشهر الحالي"] / t["شهر المقارنة"].replace(0, np.nan) - 1) * 100
+    tot = t["الفرق"].sum()
+    t["من الفرق الكلي %"] = t["الفرق"] / tot * 100 if tot else np.nan
+    t["الاسم"] = [label_of(k) for k in t.index]
+    t = t[(t["الشهر الحالي"] != 0) | (t["شهر المقارنة"] != 0)]
+    return t.sort_values("الفرق", ascending=bool(tot < 0)).reset_index(drop=True)[cols]

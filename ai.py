@@ -103,6 +103,18 @@ TOOLS = [
          "start": {"type": "string", "description": "YYYY-MM-DD"},
          "end": {"type": "string", "description": "YYYY-MM-DD"}},
          "required": ["start", "end"]}},
+    {"name": "who_changed",
+     "description": "مين السبب في الفرق بين شهرين في نفس الأيام (من يوم 1 لحد يوم X): تحصيل كل محفظة (by=portfolio) "
+                    "أو كل موظف (by=collector) في الشهرين، والفرق، ونصيب كل واحد من الفرق الكلي. "
+                    "استخدمها لأسئلة زي: ليه الشهر ده أقل من اللي فات؟ مين اللي نزل؟ أنهي محفظة كانت أحسن في سبتمبر؟",
+     "input_schema": {"type": "object", "properties": {
+         "month": {"type": "string", "description": "الشهر الحالي YYYY-MM. فاضي = الشهر الجاري"},
+         "compare_month": {"type": "string", "description": "الشهر اللي بنقارن بيه YYYY-MM"},
+         "day": {"type": "integer", "description": "لحد يوم كام. فاضي = آخر يوم فيه بيانات في الشهر الحالي"},
+         "by": {"type": "string", "enum": ["portfolio", "collector"]},
+         "portfolio": {"type": "string", "description": "لو by=collector: محفظة معيّنة (فاضي = الكل)"},
+         "limit": {"type": "integer"}},
+         "required": ["compare_month"]}},
     {"name": "amount_buckets",
      "description": "التحصيل جاي منين: توزيع التحصيل على فئات مبلغ المديونية (kind=debt) مع المديونية المُسندة والكفاءة، "
                     "أو على فئات مبلغ الدفعة نفسها (kind=payment). الفترة من شهر لشهر.",
@@ -122,6 +134,8 @@ SYSTEM = """إنت محلل بيانات تحصيل لشركة {company}. بتر
 - العلاقات بين الأرقام "مرتبطة" مش "أسباب مؤكدة". متقولش "بسبب" إلا لو واضح.
 - اذكر الفترة والمحفظة اللي حسبت عليها. الشهر اللي لسه ماخلصش لازم يتقارن بنفس المدة مش بالشهر كامل.
 - الأرقام بالريال، اكتبها بفواصل الآلاف. ابدأ بالإجابة المباشرة، بعدين التفاصيل في نقط قليلة.
+- لازم تستخدم أداة واحدة على الأقل قبل ما تجاوب. أسئلة "مين السبب / ليه الشهر ده أقل أو أعلى" → who_changed.
+- متفكرش كتير: اختار الأداة على طول، ولما النتايج ترجع اكتب الإجابة.
 
 معلومات:
 - النهارده {today}. آخر شهر مكتمل محسوب في الحكم: {asof}. البيانات اليومية متاحة من {daily_from}.
@@ -284,6 +298,28 @@ class Toolbox:
                           "يوم عمل": (ent > 0).values if ent is not None else None}).set_index("التاريخ")
         return {"المحفظة": self.names[pid], "rows": t.reset_index().to_dict("records")}, t
 
+    def who_changed(self, compare_month, month=None, day=None, by="portfolio", portfolio=None, limit=10):
+        m = _month(month, self.cur_month())
+        b = _month(compare_month, None)
+        if b is None:
+            raise ValueError("compare_month لازم يكون YYYY-MM")
+        d = int(day) if day else P.default_day(self.x["daily"], m, self.today)
+        if by == "collector":
+            pid = self.pid(portfolio)
+            names = self.x["coll"].drop_duplicates("collector_id").set_index("collector_id")["collector"] \
+                if not self.x["coll"].empty else pd.Series(dtype=str)
+            t = P.contributions(self.x["coll"], "collector_id", lambda k: names.get(k, str(k)), m, b, d, pid)
+        else:
+            pid = E.ALL
+            t = P.contributions(self.x["daily"], "pid", lambda k: self.names.get(int(k), str(k)), m, b, d)
+        tot_a, tot_b = t["الشهر الحالي"].sum(), t["شهر المقارنة"].sum()
+        top = t.head(int(limit or 10))
+        return {"الشهر الحالي": P.mlabel(m), "شهر المقارنة": P.mlabel(b), "من يوم 1 لحد يوم": d,
+                "حسب": "المحفظة" if by != "collector" else "الموظف", "المحفظة": self.names[pid],
+                "إجمالي الشهر الحالي": tot_a, "إجمالي شهر المقارنة": tot_b, "الفرق الكلي": tot_a - tot_b,
+                "أكبر المساهمين في الفرق": top.to_dict("records"),
+                "عكس الاتجاه": t[(t["الفرق"] * (tot_a - tot_b)) < 0].head(5).to_dict("records")}, top.set_index("الاسم")
+
     def amount_buckets(self, portfolio=None, kind="debt", start=None, end=None):
         pid = self.pid(portfolio)
         kind = "payment" if kind == "payment" else "debt"
@@ -355,16 +391,37 @@ def _exec(toolbox, name, args, trace):
     return payload
 
 
+def _extra(base, model):
+    """موديلات gpt-oss بتفكّر كتير وممكن تصرف كل التوكنز في التفكير وترجّع رد فاضي، فبنخليه يفكّر قليل."""
+    return {"reasoning_effort": "low"} if ("gpt-oss" in model and "groq.com" in base) else {}
+
+
 def _ask_native(q, history, toolbox, token, model, base, system):
     msgs = [{"role": "system", "content": system}] + history + [{"role": "user", "content": q}]
     trace = []
-    for _ in range(MAX_STEPS):
-        resp = _post(base, token, {"model": model, "messages": msgs, "tools": _oa_tools(), "tool_choice": "auto",
-                                   "max_tokens": 1800, "temperature": 0.2})
+    nudged = False
+    for step in range(MAX_STEPS):
+        body = {"model": model, "messages": msgs, "tools": _oa_tools(), "max_tokens": 4000, "temperature": 0.2,
+                "tool_choice": "required" if step == 0 else "auto", **_extra(base, model)}
+        try:
+            resp = _post(base, token, body)
+        except ApiError as ex:
+            if step == 0 and "tool_choice" in str(ex):  # مزوّد مش بيدعم required
+                body["tool_choice"] = "auto"
+                resp = _post(base, token, body)
+            else:
+                raise
         msg = resp["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
         if not calls:
-            return (msg.get("content") or "").strip() or "مقدرتش أطلع إجابة.", trace
+            txt = (msg.get("content") or "").strip()
+            if txt:
+                return txt, trace
+            if nudged or not trace:
+                raise ApiError("empty: الموديل رجّع رد فاضي")
+            nudged = True
+            msgs.append({"role": "user", "content": "اكتب الإجابة النهائية دلوقتي بالعامية من النتايج اللي فوق، من غير أدوات تانية."})
+            continue
         msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
         for c in calls:
             fn = c.get("function", {})
@@ -387,7 +444,8 @@ def _ask_json(q, history, toolbox, token, model, base, system):
     msgs = [{"role": "system", "content": system + JSON_RULES + tools_txt}] + history + [{"role": "user", "content": q}]
     trace = []
     for _ in range(MAX_STEPS):
-        resp = _post(base, token, {"model": model, "messages": msgs, "max_tokens": 1800, "temperature": 0.1})
+        resp = _post(base, token, {"model": model, "messages": msgs, "max_tokens": 4000, "temperature": 0.1,
+                                   **_extra(base, model)})
         txt = (resp["choices"][0]["message"].get("content") or "").strip()
         m = re.search(r"\{.*\}", txt, re.S)
         try:
@@ -395,7 +453,9 @@ def _ask_json(q, history, toolbox, token, model, base, system):
         except ValueError:
             obj = None
         if not isinstance(obj, dict):
-            return txt or "مقدرتش أطلع إجابة.", trace
+            if not txt:
+                raise ApiError("empty: الموديل رجّع رد فاضي")
+            return txt, trace
         if obj.get("answer"):
             return str(obj["answer"]), trace
         calls = obj.get("calls") or []

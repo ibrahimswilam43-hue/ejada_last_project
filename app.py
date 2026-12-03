@@ -468,6 +468,49 @@ elif view == "نبض الشهر":
                     "أيام العمل ومقارنة الشهور",
                     "يوم العمل = يوم فيه إدخال سداد في السيستم (بتاريخ الإدخال). الإجمالي محسوب بتاريخ السداد."))
 
+    # ---- مين السبب؟
+    prev_months = [x for x in months if x < m]
+    if prev_months:
+        w1, w2 = st.columns([1.2, 4], vertical_alignment="bottom")
+        cmp_m = w1.selectbox("قارن بـ", prev_months[::-1], format_func=P.mlabel, key="who_cmp")
+
+        def who_table(t, title, sub):
+            if t.empty:
+                return U.card('<p class="note">مفيش بيانات.</p>', title)
+            rows = []
+            for _, x in t.head(10).iterrows():
+                tn = "good" if x["الفرق"] > 0 else ("bad" if x["الفرق"] < 0 else "flat")
+                rows.append([U.e(x["الاسم"]), U.num(U.fm(x["الشهر الحالي"])), U.num(U.fm(x["شهر المقارنة"])),
+                             f'<span class="t-{tn}">{U.num(("+" if x["الفرق"] > 0 else "") + U.fm(x["الفرق"]))}</span>',
+                             f'<span class="t-{tn}">{U.num(U.pct(x["التغير %"]))}</span>',
+                             U.num(U.pct(x["من الفرق الكلي %"], sign=False, nd=0))])
+            return U.card(U.table([("الاسم", False), (P.mlabel(m, False), True), (P.mlabel(cmp_m, False), True),
+                                   ("الفرق", True), ("التغير", True), ("من الفرق الكلي", True)], rows), title, sub)
+
+        tp = P.contributions(X["daily"], "pid", lambda k: names.get(int(k), str(k)), m, cmp_m, day) if pid == E.ALL else None
+        cn = X["coll"].drop_duplicates("collector_id").set_index("collector_id")["collector"] if not X["coll"].empty else {}
+        tc = P.contributions(X["coll"], "collector_id", lambda k: cn.get(k, str(k)), m, cmp_m, day, pid)
+        base_t = tp if tp is not None else tc
+        tot_a, tot_b = base_t["الشهر الحالي"].sum(), base_t["شهر المقارنة"].sum()
+        dlt = tot_a - tot_b
+        lines = [f"من يوم 1 لحد يوم {day}: {P.mlabel(m, False)} {U.fm(tot_a)} مقابل {P.mlabel(cmp_m, False)} {U.fm(tot_b)} "
+                 f"(فرق {'+' if dlt >= 0 else ''}{U.fm(dlt)})."]
+        for lab, tt in (("محفظة", tp), ("موظف", tc)):
+            if tt is not None and not tt.empty and dlt:
+                x = tt.iloc[0]
+                lines.append(f"أكبر {lab} عملت الفرق: <b>{U.e(x['الاسم'])}</b> "
+                             f"({'+' if x['الفرق'] >= 0 else ''}{U.fm(x['الفرق'])}، يعني {x['من الفرق الكلي %']:.0f}% من الفرق).")
+        show(U.verdict(f"مين السبب؟ {P.mlabel(m, False)} مقابل {P.mlabel(cmp_m, False)}", lines,
+                       "good" if dlt > 0 else ("bad" if dlt < 0 else "flat")))
+        if tp is not None:
+            c1, c2 = st.columns(2, gap="medium")
+            with c1:
+                show(who_table(tp, "حسب المحفظة", "مرتّبة من أكبر مساهم في الفرق"))
+            with c2:
+                show(who_table(tc, "حسب الموظف", "مرتّبة من أكبر مساهم في الفرق"))
+        else:
+            show(who_table(tc, "حسب الموظف", "مرتّبة من أكبر مساهم في الفرق"))
+
     # ---- الموظفين
     show(f'<div class="card" style="margin-bottom:8px"><h3>الموظفين من يوم 1 لحد يوم {r["day"]}</h3>'
          f'<div class="s" style="margin:0">سداد كل موظف في نفس المدة مقارنةً بالشهور اللي قبلها</div></div>')
