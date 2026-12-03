@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
+
 import pandas as pd
 
 DATE_MIN, DATE_MAX = "2000-01-01", "2099-12-31"  # حماية من التواريخ التالفة
@@ -80,3 +82,103 @@ def fetch(odoo, states):
         _flatten(fu, "portfolio_id", "create_date:month", ["collector_id", "claim_id"]),
         _flatten(cl, "portfolio_id", "assign_date:month", ["amount", "debitor_id"]),
         names)
+
+
+# ---------------------------------------------------------------- بيانات يومية (نبض الشهر + الموظفين + الذكاء الاصطناعي)
+TZ = "Asia/Riyadh"
+TZ_HOURS = 3
+DAILY_DAYS = 400       # كام يوم لورا نسحب فيهم التحصيل اليومي لكل محفظة
+COLLECTOR_DAYS = 200   # كام يوم لورا نسحب فيهم تحصيل كل موظف يوم بيوم
+
+
+def _day(s):
+    """Odoo بيرجّع حدود اليوم للحقول datetime بتوقيت UTC، فبنرجّعها لتوقيت الرياض."""
+    if not s:
+        return None
+    ts = pd.Timestamp(s)
+    if len(str(s)) > 10:
+        ts = ts + pd.Timedelta(hours=TZ_HOURS)
+    return ts.normalize()
+
+
+def _rel(v):
+    if isinstance(v, (list, tuple)) and v:
+        return v[0], (v[1] if len(v) > 1 else None)
+    return None, None
+
+
+def _day_rows(groups, range_key, rels=(), metrics=()):
+    out = []
+    for g in groups:
+        rng = (g.get("__range") or {}).get(range_key) or {}
+        d = _day(rng.get("from"))
+        if d is None:
+            continue
+        row = {"date": d, "n": g.get("__count") or 0}
+        for key, id_col, name_col in rels:
+            i, nm = _rel(g.get(key))
+            row[id_col] = i
+            if name_col:
+                row[name_col] = nm
+        for m in metrics:
+            row[m] = g.get(m)
+        out.append(row)
+    return pd.DataFrame(out)
+
+
+def _num(df, cols):
+    for c in cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+    return df
+
+
+def empty_extra():
+    return {
+        "daily": pd.DataFrame(columns=["pid", "date", "amount", "n", "debtors"]),
+        "entry": pd.DataFrame(columns=["date", "n"]),
+        "coll": pd.DataFrame(columns=["pid", "collector_id", "collector", "date", "amount", "n"]),
+    }
+
+
+def fetch_extra(odoo, states):
+    """3 تجميعات يومية:
+    daily: التحصيل اليومي لكل محفظة (بتاريخ السداد).
+    entry: عدد الإدخالات في كل يوم (بتاريخ الإدخال create_date) = يوم عمل لو فيه إدخال.
+    coll : تحصيل كل موظف في كل محفظة يوم بيوم (لمقارنة الموظفين في نفس المدة).
+    """
+    states = list(states)
+    today = _dt.date.today()
+    since_d = (today - _dt.timedelta(days=DAILY_DAYS)).replace(day=1).isoformat()
+    since_c = (today - _dt.timedelta(days=COLLECTOR_DAYS)).replace(day=1).isoformat()
+    ctx = {"context": {"tz": TZ}}
+
+    daily = odoo.read_group(
+        "request.collection",
+        [["state", "in", states], ["receipt_date", ">=", since_d], ["receipt_date", "<", DATE_MAX]],
+        ["amount:sum", "debtor_id:count_distinct"], ["claim_type", "receipt_date:day"], True, **ctx)
+    entry = odoo.read_group(
+        "request.collection", [["create_date", ">=", since_d]],
+        ["amount:sum"], ["create_date:day"], True, **ctx)
+    coll = odoo.read_group(
+        "request.collection",
+        [["state", "in", states], ["receipt_date", ">=", since_c], ["receipt_date", "<", DATE_MAX]],
+        ["amount:sum"], ["claim_type", "collector_id", "receipt_date:day"], True, **ctx)
+
+    out = empty_extra()
+    d = _day_rows(daily, "receipt_date:day", [("claim_type", "pid", None)], ["amount", "debtor_id"])
+    if not d.empty:
+        d = d.dropna(subset=["pid"]).rename(columns={"debtor_id": "debtors"})
+        d["pid"] = d["pid"].astype(int)
+        out["daily"] = _num(d[["pid", "date", "amount", "n", "debtors"]], ["amount", "n", "debtors"])
+    e = _day_rows(entry, "create_date:day")
+    if not e.empty:
+        out["entry"] = e.groupby("date", as_index=False)["n"].sum()
+    c = _day_rows(coll, "receipt_date:day",
+                  [("claim_type", "pid", None), ("collector_id", "collector_id", "collector")], ["amount"])
+    if not c.empty:
+        c = c.dropna(subset=["pid", "collector_id"])
+        c["pid"] = c["pid"].astype(int)
+        c["collector_id"] = c["collector_id"].astype(int)
+        c["collector"] = c["collector"].fillna("").astype(str).str.strip()
+        out["coll"] = _num(c[["pid", "collector_id", "collector", "date", "amount", "n"]], ["amount", "n"])
+    return out
