@@ -17,11 +17,39 @@ import engine as E
 import pace as P
 
 HF_BASE = "https://router.huggingface.co/v1"
-MODELS = ["openai/gpt-oss-120b", "Qwen/Qwen3-235B-A22B-Instruct-2507", "meta-llama/Llama-3.3-70B-Instruct",
-          "deepseek-ai/DeepSeek-V3-0324"]
-DEFAULT_MODEL = MODELS[0]
+# مزوّدين مجانيين متوافقين مع OpenAI. كل مزوّد (وكل موديل في Groq) ليه حصة مجانية لوحده،
+# فبنمشي على السلسلة بالترتيب: لو واحد خلصت حصته أو وقع، بننقل للي بعده تلقائياً.
+PROVIDERS = {
+    "groq": {"label": "Groq", "base": "https://api.groq.com/openai/v1", "prefix": "gsk_"},
+    "gemini": {"label": "Google Gemini", "base": "https://generativelanguage.googleapis.com/v1beta/openai", "prefix": "AIza"},
+    "openrouter": {"label": "OpenRouter", "base": "https://openrouter.ai/api/v1", "prefix": "sk-or-"},
+    "huggingface": {"label": "Hugging Face", "base": HF_BASE, "prefix": "hf_"},
+}
+DEFAULT_CHAIN = """groq | openai/gpt-oss-120b
+groq | moonshotai/kimi-k2-instruct
+groq | llama-3.3-70b-versatile
+groq | qwen/qwen3-32b
+gemini | gemini-flash-latest
+gemini | gemini-flash-lite-latest
+openrouter | openrouter/free
+huggingface | openai/gpt-oss-120b"""
+DEFAULT_MODEL = "openai/gpt-oss-120b"
 MAX_STEPS = 6
-MAX_PAYLOAD = 9000  # حروف نتيجة كل حسبة اللي بتروح للموديل (توفير للرصيد المجاني)
+MAX_PAYLOAD = 6000  # حروف نتيجة كل حسبة اللي بتروح للموديل (توفير للحصة المجانية)
+
+
+def parse_chain(text, keys):
+    """'provider | model' في كل سطر → [{name, label, base, key, model}] للمزوّدين اللي ليهم مفتاح بس."""
+    out = []
+    for line in str(text or "").splitlines():
+        if "|" not in line:
+            continue
+        prov, model = [x.strip() for x in line.split("|", 1)]
+        prov = prov.lower()
+        if prov in PROVIDERS and model and keys.get(prov):
+            out.append({"name": prov, "label": PROVIDERS[prov]["label"], "base": PROVIDERS[prov]["base"],
+                        "key": keys[prov], "model": model})
+    return out
 
 TOOLS = [
     {"name": "list_portfolios",
@@ -289,11 +317,11 @@ def _post(base, token, body):
         return r.json()
     txt = r.text[:400]
     if r.status_code == 401:
-        raise ApiError("التوكن غلط أو منتهي. اعمل توكن جديد من Hugging Face بصلاحية Inference Providers.")
+        raise ApiError("401: المفتاح غلط أو منتهي.")
     if r.status_code == 402:
-        raise ApiError("الرصيد المجاني الشهري خلص. استنى الشهر الجاي، أو اشترك في PRO، أو جرّب موديل أرخص.")
+        raise ApiError("402: الرصيد المجاني خلص.")
     if r.status_code == 429:
-        raise ApiError("طلبات كتير في وقت قصير. استنى دقيقة وجرّب تاني.")
+        raise ApiError("429: الحصة المجانية خلصت أو طلبات كتير في وقت قصير.")
     raise ApiError(f"{r.status_code}: {txt}")
 
 
@@ -380,15 +408,25 @@ def _ask_json(q, history, toolbox, token, model, base, system):
     return "السؤال محتاج خطوات أكتر من المسموح. جرّب تقسّمه.", trace
 
 
-def ask(question, history, toolbox: Toolbox, token, model=None, context=None, base=None):
-    """بيرجّع (الإجابة، trace). بيجرب استدعاء الأدوات الأصلي، ولو الموديل مش بيدعمه بيرجع لطريقة JSON."""
+def ask(question, history, toolbox: Toolbox, chain, context=None):
+    """بيجرب المزوّدين بالترتيب. بيرجّع (الإجابة، trace، اسم الموديل اللي جاوب، ملاحظات الفشل)."""
     system = SYSTEM.format(**dict(context or {}))
-    hist = [{"role": h["role"], "content": h["content"]} for h in history[-6:]]
-    model, base = model or DEFAULT_MODEL, base or HF_BASE
-    try:
-        return _ask_native(question, hist, toolbox, token, model, base, system)
-    except ApiError as ex:
-        msg = str(ex)
-        if not msg[:3].isdigit() or "tool" not in msg.lower():
-            raise
-    return _ask_json(question, hist, toolbox, token, model, base, system)
+    hist = [{"role": h["role"], "content": h["content"]} for h in history[-4:]]
+    fails = []
+    for c in chain:
+        tag = f"{c['label']} · {c['model']}"
+        try:
+            try:
+                ans, trace = _ask_native(question, hist, toolbox, c["key"], c["model"], c["base"], system)
+            except ApiError as ex:
+                if "tool" not in str(ex).lower() or str(ex)[:3] in ("401", "402", "429"):
+                    raise
+                ans, trace = _ask_json(question, hist, toolbox, c["key"], c["model"], c["base"], system)
+            return ans, trace, tag, fails
+        except ApiError as ex:
+            fails.append(f"{tag}: {str(ex)[:160]}")
+            continue
+        except (requests.RequestException, KeyError, IndexError, ValueError) as ex:
+            fails.append(f"{tag}: {str(ex)[:160]}")
+            continue
+    raise ApiError("كل الموديلات المتاحة رفضت أو خلصت حصتها النهارده:\n- " + "\n- ".join(fails or ["مفيش مفاتيح متسجّلة"]))

@@ -150,17 +150,20 @@ with T_BUCKETS:
     link = (link_opts[2] if len(link_opts) > 2 else None) if link_sel == "auto" else (None if link_sel == "none" else link_sel)
 
 with T_AI:
-    hf_secret = secret("huggingface", "token")
-    if hf_secret:
-        st.caption("✓ توكن Hugging Face متسجّل في Secrets.")
-        hf_token = hf_secret
-    else:
-        hf_token = st.text_input("توكن Hugging Face (للتجربة: بيتنسي لما تقفل الصفحة)", type="password",
-                                 key="cfg_hf_token", placeholder="hf_...")
-    model_sel = st.selectbox("الموديل", AI.MODELS + ["موديل تاني…"], key="cfg_model",
-                             help="لو موديل مش شغال، جرّب غيره. كلهم بيتحاسبوا من نفس الرصيد المجاني.")
-    hf_model = st.text_input("اسم الموديل من Hugging Face", key="cfg_model_custom") if model_sel == "موديل تاني…" else model_sel
-    hf_base = st.text_input("عنوان الـ API (متغيّروش غير لو عارف)", AI.HF_BASE, key="cfg_base")
+    st.caption("التطبيق بيجرب الموديلات بالترتيب، ولو واحد خلصت حصته المجانية بينقل للي بعده لوحده. "
+               "كل ما تضيف مفاتيح أكتر، الحصة اليومية تكبر. الأفضل تحطهم في Secrets تحت [ai].")
+    ai_keys = {}
+    for prov, meta in AI.PROVIDERS.items():
+        sk = secret("ai", prov) or (secret("huggingface", "token") if prov == "huggingface" else None)
+        if sk:
+            st.markdown(f"✅ **{meta['label']}**: متسجّل في Secrets")
+            ai_keys[prov] = sk
+        else:
+            ai_keys[prov] = st.text_input(f"مفتاح {meta['label']} (للتجربة، بيتنسي لما تقفل الصفحة)", type="password",
+                                          key=f"cfg_key_{prov}", placeholder=meta["prefix"] + "...").strip()
+    chain_txt = st.text_area("ترتيب الموديلات (مزوّد | موديل) — غيّره لو موديل اتشال أو عاوز تقدّم واحد",
+                             AI.DEFAULT_CHAIN, height=190, key="cfg_chain")
+    ai_chain = AI.parse_chain(chain_txt, ai_keys)
 
 S = E.Settings(window=window, baseline=baseline, green=green / 100, red=red / 100,
                min_history=min_hist, min_monthly=float(min_monthly))
@@ -630,18 +633,20 @@ elif view == "فئات المديونية":
 
 # ================================================================ اسأل بياناتك
 elif view == "اسأل بياناتك":
-    if not hf_token:
+    if not ai_chain:
         show(U.card(
             '<ol class="steps">'
-            '<li>اعمل حساب مجاني على <b>huggingface.co/join</b>.</li>'
-            '<li>من <b>Settings ← Access Tokens</b> دوس <b>Create new token</b>، اختار <b>Fine-grained</b>، '
-            'وعلّم على <b>Make calls to Inference Providers</b>. انسخ التوكن (بيبدأ بـ <code>hf_</code>).</li>'
-            '<li><b>للتجربة بسرعة:</b> الصقه في ⚙️ الإعدادات ← الذكاء الاصطناعي (بيتنسي لما تقفل الصفحة).</li>'
-            '<li><b>للدايم:</b> في Streamlit Cloud افتح Settings ← Secrets وضيف:<br>'
-            '<code>[huggingface]</code><br><code>token = "hf_..."</code></li></ol>'
-            '<p class="note">الحساب المجاني عليه رصيد شهري صغير، يكفي تجربة عدد محدود من الأسئلة. لو خلص، الصفحة هتقولك، '
-            'وتقدر تكمّل الشهر اللي بعده أو تشترك في PRO. التوكن سرّي زي باسورد Odoo: متحطهوش في الكود ولا على GitHub.</p>',
-            "اسأل بياناتك محتاجة توكن Hugging Face (مجاني)", "خطوات مرة واحدة، حوالي 3 دقايق"))
+            '<li><b>Groq (الأساسي، الأقوى):</b> سجّل في <b>console.groq.com</b> ← API Keys ← Create API Key. '
+            'بيبدأ بـ <code>gsk_</code>. مجاني ومن غير كارت.</li>'
+            '<li><b>Google Gemini (احتياطي):</b> من <b>aistudio.google.com</b> ← Get API key. بيبدأ بـ <code>AIza</code>.</li>'
+            '<li><b>OpenRouter (احتياطي):</b> من <b>openrouter.ai</b> ← Keys. بيبدأ بـ <code>sk-or-</code>.</li>'
+            '<li><b>Hugging Face (احتياطي أخير):</b> Access Tokens ← Fine-grained بصلاحية Inference Providers.</li>'
+            '<li>للتجربة: الصق المفاتيح في ⚙️ الإعدادات ← الذكاء الاصطناعي. للدايم: في Streamlit Secrets:<br>'
+            '<code>[ai]</code><br><code>groq = "gsk_..."</code><br><code>gemini = "AIza..."</code><br>'
+            '<code>openrouter = "sk-or-..."</code><br><code>huggingface = "hf_..."</code></li></ol>'
+            '<p class="note">مفيش موديل قوي مجاني من غير أي حدود، فالتطبيق بيجمع الحصص المجانية: بيبدأ بأقوى موديل، '
+            'ولو حصته خلصت بينقل للي بعده لوحده. المفاتيح سرّية: متحطهاش في الكود ولا على GitHub.</p>',
+            "اسأل بياناتك محتاجة مفتاح مجاني واحد على الأقل", "Groq لوحده كفاية للبداية، والباقي احتياطي"))
         st.stop()
     X = load_extra() or data.empty_extra()
     tb = AI.Toolbox(frames, X, S, asof, frames["names"], buckets=load_buckets())
@@ -668,8 +673,8 @@ elif view == "اسأل بياناتك":
                     show(U.df_table(tt))
 
     c1, c2 = st.columns([5, 1], vertical_alignment="center")
-    c1.caption(f"الموديل: {hf_model} · الأرقام كلها بتتحسب بالكود من Odoo، والموديل بيختار الحسبة ويكتب الإجابة. "
-               "مفيش أي بيانات مديونين بتتبعت له.")
+    c1.caption(f"{len(ai_chain)} موديل جاهز بالترتيب، أولهم {ai_chain[0]['model']} · الأرقام كلها بتتحسب بالكود من Odoo، "
+               "والموديل بيختار الحسبة ويكتب الإجابة. مفيش أي بيانات مديونين بتتبعت له.")
     if c2.button("محادثة جديدة", use_container_width=True):
         st.session_state["chat"] = []
         st.rerun()
@@ -686,6 +691,8 @@ elif view == "اسأل بياناتك":
     for msg in chat:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            if msg.get("used"):
+                st.caption(f"جاوب: {msg['used']}")
             show_trace(msg.get("trace"))
     q = st.chat_input("اسأل أي حاجة عن التحصيل...") or st.session_state.pop("pending", None)
     if q:
@@ -693,10 +700,14 @@ elif view == "اسأل بياناتك":
             st.markdown(q)
         with st.chat_message("assistant"):
             with st.spinner("بحسب..."):
+                used, fails = None, []
                 try:
-                    ans, trace = AI.ask(q, chat, tb, hf_token, hf_model, ctx, hf_base)
+                    ans, trace, used, fails = AI.ask(q, chat, tb, ai_chain, ctx)
                 except Exception as ex:  # noqa: BLE001
                     ans, trace = f"حصلت مشكلة: {ex}", []
             st.markdown(ans)
+            if used:
+                st.caption(f"جاوب: {used}" + (f" · اتخطّى {len(fails)} موديل خلصت حصته أو وقع" if fails else ""))
             show_trace(trace)
-        chat += [{"role": "user", "content": q}, {"role": "assistant", "content": ans, "trace": trace}]
+        chat += [{"role": "user", "content": q}, {"role": "assistant", "content": ans, "trace": trace,
+                  "used": used}]
