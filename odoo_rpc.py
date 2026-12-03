@@ -4,6 +4,7 @@
     odoo.call(model, method, args, kwargs)
     odoo.read_group(model, domain, fields, groupby, include_archived)
 """
+__version__ = "2026.12.03-3"
 import xmlrpc.client
 
 

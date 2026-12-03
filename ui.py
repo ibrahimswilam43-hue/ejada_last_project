@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+__version__ = "2026.12.03-3"
+
 from html import escape
 
 import numpy as np

@@ -36,6 +36,14 @@ PAGES = ["نظرة عامة", "التنبيهات", "نبض الشهر", "تحل
 
 st.set_page_config(page_title="صحة التحصيل", page_icon="📈", layout="wide", initial_sidebar_state="collapsed")
 
+APP_VERSION = "2026.12.03-3"
+_old = [m.__name__ + ".py" for m in (U, AI, data, P, E, BK, I, CL, DR, AS, FC)
+        if getattr(m, "__version__", None) != APP_VERSION]
+if _old:
+    st.error("ملفات قديمة على GitHub: " + "، ".join(_old) + ". ارفع كل الملفات اللي في الـ zip الأخير (مش app.py بس)، "
+             "وبعدين من Manage app دوس Reboot app.")
+    st.stop()
+
 
 def show(html, where=None):
     U.show(where or st, html)
